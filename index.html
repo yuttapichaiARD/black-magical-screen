@@ -1,0 +1,2267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Black Magical Screen</title>
+<!--
+  Black Magical Screen: a full-screen black page with quiet mouse effects for FW/HW engineers.
+  Modes: 1 Scope, 2 PCB router, 3 Electron field. After 20 s without input the screen fades to black;
+  the top-left info panel (key I) and the top-right Trace Runner game (key G, autopilot until you jump) stay on. Clock synced with timeapi.io (time.is forbids scripts).
+  Open by double-click, no server and no network needed.
+  URL options: ?mode=scope|pcb|field  ?demo (scripted mouse, &warm=N runs N s first)  ?selftest (checks, result in the title)
+  Author: YUTTAPICHAI-R083, 2026-12-16
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; display: block; }
+  #info {
+    position: fixed; left: 12px; top: 12px; box-sizing: border-box; padding: 6px 8px; overflow: hidden;
+    font-family: Consolas, "Cascadia Mono", "Courier New", monospace; line-height: 1.25;
+    color: #4f7a5a; background: rgba(0, 0, 0, 0.55); pointer-events: none; user-select: none; display: none;
+  }
+  #info .clk { display: flex; align-items: center; gap: 0.9em; margin-bottom: 0.35em; white-space: pre; }
+  #info .big { font-size: 3em; line-height: 1.05; color: #a8e0b4; letter-spacing: 0.03em; }
+  #info .side { line-height: 1.25; color: #7fb08a; }
+  #info .txt { white-space: pre; }
+  #info .h { color: #7fb08a; }
+  #info .w { color: #b9a24f; }
+  #game { position: fixed; top: 12px; right: auto; display: none; pointer-events: none; }
+  #fader { position: fixed; inset: 0; background: #000; opacity: 0; pointer-events: none; }
+  #breath {
+    position: fixed; left: 50%; top: 50%; width: 70vmin; height: 70vmin; transform: translate(-50%, -50%);
+    border-radius: 50%; opacity: 0; pointer-events: none;
+    background: radial-gradient(circle, rgba(150, 205, 255, 1) 0%, rgba(150, 205, 255, 0.45) 18%, rgba(150, 205, 255, 0) 60%);
+  }
+  #hud {
+    position: fixed; left: 14px; bottom: 12px; max-width: calc(100vw - 28px);
+    font: 12px/1.4 Consolas, "Cascadia Mono", "Courier New", monospace; color: #5f8f6a;
+    white-space: pre; overflow: hidden; text-overflow: ellipsis;
+    opacity: 0; transition: opacity 0.6s; pointer-events: none; user-select: none;
+  }
+  #help {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); display: none;
+    font: 13px/1.7 Consolas, "Cascadia Mono", "Courier New", monospace; color: #7fb08a; white-space: pre;
+    background: rgba(0, 0, 0, 0.88); border: 1px solid #1d3326; padding: 18px 26px; pointer-events: none;
+  }
+  #selftest {
+    position: fixed; left: 12px; top: 12px; display: none; pointer-events: none;
+    font: 12px/1.5 Consolas, "Courier New", monospace; color: #8f8; white-space: pre;
+  }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="fx"></canvas>
+<div id="fader"></div>
+<div id="breath"></div>
+<div id="info"><div class="clk"><span class="big"></span><span class="side"></span></div><div class="txt"></div></div>
+<canvas id="game"></canvas>
+<div id="hud"></div>
+<div id="help">BLACK MAGICAL SCREEN
+
+1   Scope          wheel: time/div      click: run / stop
+2   PCB router     wheel: track width   click: via + new net
+3   Field          wheel: charge        click: attract / repel
+
+F or double-click   full screen (Esc leaves)
+W   keep the screen awake
+B   breathing glow while idle
+C   clear the current mode
+I   info panel (stays on while idle): clock, Samut Prakan, geek data
+G   trace runner game (Space / Up / click the strip to jump, hold = higher)
+H   this help
+
+No input for 20 s: the screen fades to black.
+Move the mouse to come back.</div>
+<pre id="selftest"></pre>
+
+<script>
+'use strict';
+(function () {
+  // ---------------------------------------------------------------- constants
+  const IDLE_S = 20;          // no input for this long starts the fade to black
+  const FADE_OUT_S = 3;
+  const FADE_IN_S = 0.4;
+  const HUD_S = 3;
+  const BREATH_IN_S = 4;
+  const BREATH_OUT_S = 6;
+  const BREATH_PEAK = 0.08;   // peak opacity of the idle glow
+  const TDIV_MS = [1, 2, 5, 10, 20, 50, 100, 200, 500];
+  const VDIV_V = 0.5;
+  const PCB_WIDTH_MM = [0.15, 0.25, 0.4];
+  const CHARGE_NC = [1, 2, 3, 5, 8];
+  const PX_PER_MM = 10;
+  const MODE_ORDER = ['scope', 'pcb', 'field'];
+  const SETTINGS_KEY = 'black-magical-screen.settings';
+  const DEFAULTS = Object.freeze({
+    v: 1, mode: 'scope', breathe: true, wake: false, tdiv: 6, width: 1, charge: 2, attract: true, info: true, game: true
+  });
+
+  const params = new URLSearchParams(location.search);
+  const SELFTEST = params.has('selftest');
+  const DEMO = params.has('demo');
+
+  // ---------------------------------------------------------------- pure helpers (covered by the self test)
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  function sanitizeSettings(raw) {
+    const out = Object.assign({}, DEFAULTS);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    const has = (k) => Object.prototype.hasOwnProperty.call(raw, k);
+    const isIdx = (v, n) => Number.isInteger(v) && v >= 0 && v < n;
+    if (has('mode') && MODE_ORDER.indexOf(raw.mode) >= 0) out.mode = raw.mode;
+    if (has('breathe') && typeof raw.breathe === 'boolean') out.breathe = raw.breathe;
+    if (has('wake') && typeof raw.wake === 'boolean') out.wake = raw.wake;
+    if (has('attract') && typeof raw.attract === 'boolean') out.attract = raw.attract;
+    if (has('info') && typeof raw.info === 'boolean') out.info = raw.info;
+    if (has('game') && typeof raw.game === 'boolean') out.game = raw.game;
+    if (has('tdiv') && isIdx(raw.tdiv, TDIV_MS.length)) out.tdiv = raw.tdiv;
+    if (has('width') && isIdx(raw.width, PCB_WIDTH_MM.length)) out.width = raw.width;
+    if (has('charge') && isIdx(raw.charge, CHARGE_NC.length)) out.charge = raw.charge;
+    return out;
+  }
+
+  function parseSettings(text) {
+    if (typeof text !== 'string') return sanitizeSettings(null);
+    try { return sanitizeSettings(JSON.parse(text)); } catch (e) { return sanitizeSettings(null); }
+  }
+
+  // Master brightness: 1 = effects visible, 0 = pure black.
+  function stepFader(b, idleS, dt) {
+    return idleS >= IDLE_S ? Math.max(0, b - dt / FADE_OUT_S) : Math.min(1, b + dt / FADE_IN_S);
+  }
+
+  // 0..1, rises for BREATH_IN_S, falls for BREATH_OUT_S, repeats.
+  function breathValue(t) {
+    const period = BREATH_IN_S + BREATH_OUT_S;
+    const p = ((t % period) + period) % period;
+    if (p < BREATH_IN_S) return 0.5 - 0.5 * Math.cos(Math.PI * p / BREATH_IN_S);
+    return 0.5 + 0.5 * Math.cos(Math.PI * (p - BREATH_IN_S) / BREATH_OUT_S);
+  }
+
+  // Corner of an octilinear route from A to M: a straight leg along the major axis, then a 45 degree leg.
+  function octiCorner(ax, ay, mx, my) {
+    const dx = mx - ax, dy = my - ay;
+    if (Math.abs(dx) >= Math.abs(dy)) return { x: mx - Math.sign(dx) * Math.abs(dy), y: ay };
+    return { x: ax, y: my - Math.sign(dy) * Math.abs(dx) };
+  }
+
+  // ---------------------------------------------------------------- geo helpers: Samut Prakan (pure)
+  const SITE = { name: 'SAMUT PRAKAN', lat: 13.599, lon: 100.600, tzH: 7 };
+  const D2R = Math.PI / 180, R2D = 180 / Math.PI;
+  const EARTH_R = 6371.0088;
+  const DAY_MS = 86400000;
+  const SYNODIC_D = 29.530588853;
+
+  function wrap180(d) { return (((d + 180) % 360) + 360) % 360 - 180; }
+  function jdFromMs(ms) { return ms / DAY_MS + 2440587.5; }
+  function num(v) { return (typeof v === 'number' && isFinite(v)) ? v : NaN; }
+
+  // NOAA solar equations: declination (rad) and equation of time (minutes).
+  function solarDeclEqt(ms) {
+    const T = (jdFromMs(ms) - 2451545) / 36525;
+    const L0 = (280.46646 + T * (36000.76983 + T * 0.0003032)) % 360;
+    const M = 357.52911 + T * (35999.05029 - 0.0001537 * T);
+    const e = 0.016708634 - T * (0.000042037 + 0.0000001267 * T);
+    const Mr = M * D2R;
+    const C = Math.sin(Mr) * (1.914602 - T * (0.004817 + 0.000014 * T)) +
+      Math.sin(2 * Mr) * (0.019993 - 0.000101 * T) + Math.sin(3 * Mr) * 0.000289;
+    const omega = (125.04 - 1934.136 * T) * D2R;
+    const lambda = (L0 + C - 0.00569 - 0.00478 * Math.sin(omega)) * D2R;
+    const eps0 = 23 + (26 + (21.448 - T * (46.815 + T * (0.00059 - T * 0.001813))) / 60) / 60;
+    const eps = (eps0 + 0.00256 * Math.cos(omega)) * D2R;
+    const decl = Math.asin(Math.sin(eps) * Math.sin(lambda));
+    const y = Math.pow(Math.tan(eps / 2), 2);
+    const L0r = L0 * D2R;
+    const eqt = 4 * R2D * (y * Math.sin(2 * L0r) - 2 * e * Math.sin(Mr) + 4 * e * y * Math.sin(Mr) * Math.cos(2 * L0r) -
+      0.5 * y * y * Math.sin(4 * L0r) - 1.25 * e * e * Math.sin(2 * Mr));
+    return { decl: decl, eqt: eqt };
+  }
+  function hourAngleDeg(ms, lon, eqt) {
+    const minutes = (((ms % DAY_MS) + DAY_MS) % DAY_MS) / 60000;
+    return wrap180((minutes + eqt + 4 * lon) / 4 - 180);
+  }
+  // Apparent sun elevation (with refraction) and azimuth from north, degrees.
+  function sunPosition(ms, lat, lon) {
+    const p = solarDeclEqt(ms);
+    const ha = hourAngleDeg(ms, lon, p.eqt) * D2R, la = lat * D2R;
+    const sinEl = Math.sin(la) * Math.sin(p.decl) + Math.cos(la) * Math.cos(p.decl) * Math.cos(ha);
+    let el = Math.asin(clamp(sinEl, -1, 1)) * R2D;
+    if (el > -1) el += 1.02 / Math.tan((el + 10.3 / (el + 5.11)) * D2R) / 60;
+    const az = (Math.atan2(Math.sin(ha), Math.cos(ha) * Math.sin(la) - Math.tan(p.decl) * Math.cos(la)) * R2D + 540) % 360;
+    return { el: el, az: az };
+  }
+  // Sunrise, solar noon and sunset (UTC ms) for the local day starting at midnightMs.
+  function sunTimes(midnightMs, lat, lon) {
+    let noon = midnightMs + 12 * 3600000;
+    for (let k = 0; k < 4; k++) noon -= hourAngleDeg(noon, lon, solarDeclEqt(noon).eqt) * 240000;
+    const la = lat * D2R;
+    const event = (sign) => {
+      let t = noon;
+      for (let k = 0; k < 5; k++) {
+        const p = solarDeclEqt(t);
+        const c = (Math.sin(-0.833 * D2R) - Math.sin(la) * Math.sin(p.decl)) / (Math.cos(la) * Math.cos(p.decl));
+        if (c < -1 || c > 1) return NaN;
+        t -= (hourAngleDeg(t, lon, p.eqt) - sign * Math.acos(c) * R2D) * 240000;
+      }
+      return t;
+    };
+    return { rise: event(-1), noon: noon, set: event(1) };
+  }
+  function localMidnight(ms, tzH) {
+    const off = tzH * 3600000;
+    return Math.floor((ms + off) / DAY_MS) * DAY_MS - off;
+  }
+
+  // Meeus, Astronomical Algorithms ch. 49: time of new (full = false) or full moon number k, UTC ms.
+  function moonPhaseMs(k, full) {
+    const T = k / 1236.85;
+    let jde = 2451550.09766 + 29.530588861 * k + 0.00015437 * T * T - 0.00000015 * T * T * T + 0.00000000073 * T * T * T * T;
+    const E = 1 - 0.002516 * T - 0.0000074 * T * T;
+    const M = (2.5534 + 29.1053567 * k - 0.0000014 * T * T) * D2R;
+    const Mp = (201.5643 + 385.81693528 * k + 0.0107582 * T * T) * D2R;
+    const F = (160.7108 + 390.67050284 * k - 0.0016118 * T * T) * D2R;
+    const Om = (124.7746 - 1.56375588 * k) * D2R;
+    const s = Math.sin;
+    const a = full ? [-0.40614, 0.17302, 0.01614, 0.01043, 0.00734, -0.00515, 0.00209]
+      : [-0.40720, 0.17241, 0.01608, 0.01039, 0.00739, -0.00514, 0.00208];
+    jde += a[0] * s(Mp) + a[1] * E * s(M) + a[2] * s(2 * Mp) + a[3] * s(2 * F) + a[4] * E * s(Mp - M) +
+      a[5] * E * s(Mp + M) + a[6] * E * E * s(2 * M) - 0.00111 * s(Mp - 2 * F) - 0.00057 * s(Mp + 2 * F) +
+      0.00056 * E * s(2 * Mp + M) - 0.00042 * s(3 * Mp) + 0.00042 * E * s(M + 2 * F) + 0.00038 * E * s(M - 2 * F) -
+      0.00024 * E * s(2 * Mp - M) - 0.00017 * s(Om);
+    return (jde - 2440587.5) * DAY_MS - 69000;      // TT to UTC: delta T about 69 s
+  }
+  function moonInfo(ms) {
+    const k0 = Math.floor((jdFromMs(ms) - 2451550.09766) / 29.530588861);
+    let lastNew = -Infinity, nextNew = Infinity, nextFull = Infinity;
+    for (let k = k0 - 2; k <= k0 + 2; k++) {
+      const n = moonPhaseMs(k, false), f = moonPhaseMs(k + 0.5, true);
+      if (n <= ms && n > lastNew) lastNew = n;
+      if (n > ms && n < nextNew) nextNew = n;
+      if (f > ms && f < nextFull) nextFull = f;
+    }
+    const age = (ms - lastNew) / DAY_MS;
+    const frac = clamp(age / SYNODIC_D, 0, 1);
+    const names = ['new', 'waxing crescent', 'first quarter', 'waxing gibbous', 'full', 'waning gibbous', 'last quarter', 'waning crescent'];
+    const bounds = [0.0339, 0.216, 0.284, 0.466, 0.534, 0.716, 0.784, 0.966];
+    let name = 'new';
+    for (let i = 0; i < bounds.length; i++) if (frac < bounds[i]) { name = names[i]; break; }
+    return { age: age, illum: (1 - Math.cos(2 * Math.PI * frac)) / 2, name: name, nextFull: nextFull, nextNew: nextNew };
+  }
+
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    const p1 = lat1 * D2R, p2 = lat2 * D2R, dp = p2 - p1, dl = (lon2 - lon1) * D2R;
+    const h = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+    return 2 * EARTH_R * Math.asin(Math.min(1, Math.sqrt(h)));
+  }
+  function bearingDeg(lat1, lon1, lat2, lon2) {
+    const p1 = lat1 * D2R, p2 = lat2 * D2R, dl = (lon2 - lon1) * D2R;
+    const y = Math.sin(dl) * Math.cos(p2), x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+    return (Math.atan2(y, x) * R2D + 360) % 360;
+  }
+  const COMPASS16 = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+  function compass(deg) { return COMPASS16[Math.round((((deg % 360) + 360) % 360) / 22.5) % 16]; }
+
+  // Elevation (deg) and slant range (km) of a satellite seen from an observer on a spherical earth.
+  function satLook(lat, lon, satLat, satLon, altKm) {
+    const ecef = (la, lo, r) => [r * Math.cos(la * D2R) * Math.cos(lo * D2R), r * Math.cos(la * D2R) * Math.sin(lo * D2R), r * Math.sin(la * D2R)];
+    const o = ecef(lat, lon, EARTH_R), s = ecef(satLat, satLon, EARTH_R + altKm);
+    const d = [s[0] - o[0], s[1] - o[1], s[2] - o[2]];
+    const range = Math.hypot(d[0], d[1], d[2]);
+    const up = (d[0] * o[0] + d[1] * o[1] + d[2] * o[2]) / EARTH_R;
+    return { el: Math.asin(clamp(up / range, -1, 1)) * R2D, range: range };
+  }
+
+  // NOAA G-scale: G1 = Kp 5 (5-..5+), G2 = Kp 6, G3 = Kp 7, G4 = Kp 8 including 9-, G5 = Kp 9.
+  function kpLevel(kp) {
+    if (!(kp >= 0)) return 'n/a';
+    if (kp >= 8.835) return 'G5 extreme';
+    if (kp >= 7.5) return 'G4 severe';
+    if (kp >= 6.5) return 'G3 strong';
+    if (kp >= 5.5) return 'G2 moderate';
+    if (kp >= 4.5) return 'G1 minor';
+    if (kp >= 4) return 'active';
+    return 'quiet';
+  }
+  function aqiWord(aqi) {
+    if (!(aqi >= 0)) return '';
+    if (aqi <= 50) return 'good';
+    if (aqi <= 100) return 'moderate';
+    if (aqi <= 150) return 'unhealthy for sensitive';
+    if (aqi <= 200) return 'unhealthy';
+    if (aqi <= 300) return 'very unhealthy';
+    return 'hazardous';
+  }
+  const WMO = { 0: 'clear sky', 1: 'mainly clear', 2: 'partly cloudy', 3: 'overcast', 45: 'fog', 48: 'rime fog',
+    51: 'light drizzle', 53: 'drizzle', 55: 'dense drizzle', 56: 'freezing drizzle', 57: 'freezing drizzle',
+    61: 'light rain', 63: 'rain', 65: 'heavy rain', 66: 'freezing rain', 67: 'freezing rain',
+    71: 'light snow', 73: 'snow', 75: 'heavy snow', 77: 'snow grains', 80: 'light showers', 81: 'showers',
+    82: 'violent showers', 85: 'snow showers', 86: 'snow showers', 95: 'thunderstorm', 96: 'thunderstorm, hail',
+    99: 'thunderstorm, hail' };
+  function wmoText(code) { return Object.prototype.hasOwnProperty.call(WMO, code) ? WMO[code] : 'code ' + code; }
+
+  // Turning points of an hourly series with hysteresis thr (m); time and height refined by a parabola.
+  function tideExtremes(times, vals, thr) {
+    const n = vals.length, idx = [];
+    let mode = 0, ci = 0, lo = 0, hi = 0;
+    for (let i = 1; i < n; i++) {
+      if (mode === 0) {
+        if (vals[i] > vals[hi]) hi = i;
+        if (vals[i] < vals[lo]) lo = i;
+        if (vals[hi] - vals[lo] >= thr) {
+          if (hi > lo) { idx.push([lo, 'low']); mode = 1; ci = hi; } else { idx.push([hi, 'high']); mode = -1; ci = lo; }
+        }
+      } else if (mode === 1) {
+        if (vals[i] >= vals[ci]) ci = i; else if (vals[ci] - vals[i] >= thr) { idx.push([ci, 'high']); mode = -1; ci = i; }
+      } else {
+        if (vals[i] <= vals[ci]) ci = i; else if (vals[i] - vals[ci] >= thr) { idx.push([ci, 'low']); mode = 1; ci = i; }
+      }
+    }
+    const out = [];
+    for (const [i, type] of idx) {
+      if (i <= 0 || i >= n - 1) continue;          // a series end is not a turning point
+      const y0 = vals[i - 1], y1 = vals[i], y2 = vals[i + 1];
+      const den = y0 - 2 * y1 + y2;
+      const off = den !== 0 ? clamp(0.5 * (y0 - y2) / den, -1, 1) : 0;
+      out.push({ t: times[i] + off * (times[i + 1] - times[i]), v: y1 - 0.25 * (y0 - y2) * off, type: type });
+    }
+    return out;
+  }
+  function tideNow(times, vals, ms) {
+    for (let i = 0; i + 1 < times.length; i++) {
+      if (times[i] <= ms && ms < times[i + 1]) {
+        const f = (ms - times[i]) / (times[i + 1] - times[i]);
+        const slope = vals[i + 1] - vals[i];
+        return { v: vals[i] + slope * f, trend: Math.abs(slope) < 0.02 ? 'slack' : (slope > 0 ? 'rising' : 'falling') };
+      }
+    }
+    return null;
+  }
+
+  // Parsers: response JSON -> small plain object, or null when the shape is wrong.
+  function parseWx(j) {
+    const c = j && j.current;
+    if (!c || !isFinite(num(c.time)) || !isFinite(num(c.temperature_2m))) return null;
+    return { t: c.time * 1000, temp: num(c.temperature_2m), feels: num(c.apparent_temperature), rh: num(c.relative_humidity_2m),
+      code: num(c.weather_code), wind: num(c.wind_speed_10m), dir: num(c.wind_direction_10m), p: num(c.pressure_msl),
+      cloud: num(c.cloud_cover), uv: num(c.uv_index), rain: num(c.precipitation) };
+  }
+  function parseAir(j) {
+    const c = j && j.current;
+    if (!c || !isFinite(num(c.time)) || !isFinite(num(c.pm2_5))) return null;
+    return { t: c.time * 1000, pm25: num(c.pm2_5), pm10: num(c.pm10), aqi: num(c.us_aqi) };
+  }
+  function parseTide(j) {
+    const h = j && j.hourly;
+    if (!h || !Array.isArray(h.time) || !Array.isArray(h.sea_level_height_msl)) return null;
+    const times = [], vals = [];
+    for (let i = 0; i < h.time.length && i < h.sea_level_height_msl.length; i++) {
+      const t = num(h.time[i]), v = num(h.sea_level_height_msl[i]);
+      if (isFinite(t) && isFinite(v)) { times.push(t * 1000); vals.push(v); }
+    }
+    return times.length >= 3 ? { times: times, vals: vals } : null;
+  }
+  function parseEq(j) {
+    if (!j || !Array.isArray(j.features)) return null;
+    const list = [];
+    for (const f of j.features) {
+      const p = f && f.properties, g = f && f.geometry && f.geometry.coordinates;
+      if (!p || !Array.isArray(g)) continue;
+      const q = { mag: num(p.mag), place: typeof p.place === 'string' ? p.place : '?', t: num(p.time), lon: num(g[0]), lat: num(g[1]) };
+      if ([q.mag, q.t, q.lon, q.lat].every(isFinite)) list.push(q);
+    }
+    return { list: list };
+  }
+  function parseIss(j) {
+    if (!j || !isFinite(num(j.latitude)) || !isFinite(num(j.longitude)) || !isFinite(num(j.altitude))) return null;
+    return { t: num(j.timestamp) * 1000, lat: j.latitude, lon: j.longitude, alt: j.altitude, sunlit: j.visibility === 'daylight' };
+  }
+  function parseKp(j) {
+    if (!Array.isArray(j)) return null;
+    const list = [];
+    for (const r of j) {
+      let tag, kp;
+      if (Array.isArray(r)) { tag = r[0]; kp = Number(r[1]); } else if (r && typeof r === 'object') { tag = r.time_tag; kp = Number(r.Kp); }
+      if (typeof tag !== 'string' || !isFinite(kp)) continue;       // also skips a header row
+      const t = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(tag) ? tag : tag.replace(' ', 'T') + 'Z');
+      if (isFinite(t)) list.push({ t: t, kp: kp });
+    }
+    return list.length ? { list: list.slice(-16) } : null;
+  }
+
+  const GEO_SOURCES = [
+    { id: 'wx', everyS: 900, parse: parseWx,
+      url: 'https://api.open-meteo.com/v1/forecast?latitude=13.599&longitude=100.6&current=temperature_2m,relative_humidity_2m,' +
+        'apparent_temperature,precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,uv_index' +
+        '&timezone=Asia%2FBangkok&timeformat=unixtime&forecast_days=1' },
+    { id: 'air', everyS: 1800, parse: parseAir,
+      url: 'https://air-quality-api.open-meteo.com/v1/air-quality?latitude=13.599&longitude=100.6&current=pm2_5,pm10,us_aqi&timeformat=unixtime' },
+    { id: 'tide', everyS: 3600, parse: parseTide,
+      url: 'https://marine-api.open-meteo.com/v1/marine?latitude=13.46&longitude=100.63&hourly=sea_level_height_msl' +
+        '&past_days=1&forecast_days=2&timezone=Asia%2FBangkok&timeformat=unixtime' },
+    { id: 'eq', everyS: 600, parse: parseEq, url: 'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_week.geojson' },
+    { id: 'iss', everyS: 10, parse: parseIss, url: 'https://api.wheretheiss.at/v1/satellites/25544' },
+    { id: 'kp', everyS: 1800, parse: parseKp, url: 'https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json' }
+  ];
+  const GEO_BACKOFF_MAX_S = 1800;
+
+  // Fetch scheduler. tick() starts every due request while the user is looking; fetchFn is injectable.
+  function makeGeo() {
+    const st = {};
+    for (const s of GEO_SOURCES) st[s.id] = { data: null, at: 0, nextAt: 0, fails: 0, inflight: false, okAt: 0 };
+    // slow: the user is away (screen idle); the ISS then polls every 60 s instead of 10 s.
+    function tick(nowMs, active, fetchFn, slow) {
+      if (!active) return 0;
+      let started = 0;
+      for (const s of GEO_SOURCES) {
+        const x = st[s.id];
+        if (x.inflight || nowMs < x.nextAt) continue;
+        if (slow && s.id === 'iss' && x.data && nowMs - x.at < 60000) continue;
+        x.inflight = true;
+        started++;
+        Promise.resolve().then(() => fetchFn(s.url)).then((json) => {
+          const d = s.parse(json);
+          if (!d) throw new Error('bad shape');
+          x.data = d; x.at = nowMs; x.fails = 0; x.nextAt = nowMs + s.everyS * 1000;
+          if (s.id !== 'iss') saveGeoCache();
+        }).catch(() => {
+          x.fails++;
+          x.nextAt = nowMs + Math.min(GEO_BACKOFF_MAX_S, 60 * Math.pow(2, x.fails - 1)) * 1000;   // 1, 2, 4 .. 30 min
+        }).then(() => { x.inflight = false; });
+      }
+      return started;
+    }
+    function cacheText() {
+      const o = {};
+      for (const s of GEO_SOURCES) if (s.id !== 'iss' && st[s.id].data) o[s.id] = { at: st[s.id].at, data: st[s.id].data };
+      return JSON.stringify(o);
+    }
+    // Restore cached results; anything malformed is dropped. Stale sources fetch at the next tick.
+    function loadCacheText(text) {
+      let o = null;
+      try { o = JSON.parse(text); } catch (e) { o = null; }
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return 0;
+      let n = 0;
+      for (const s of GEO_SOURCES) {
+        const c = Object.prototype.hasOwnProperty.call(o, s.id) ? o[s.id] : null;
+        if (!c || typeof c !== 'object' || !isFinite(num(c.at)) || !cachedOk(s.id, c.data)) continue;
+        const x = st[s.id];
+        x.data = c.data; x.at = c.at; x.nextAt = c.at + s.everyS * 1000;
+        n++;
+      }
+      return n;
+    }
+    return { st: st, tick: tick, cacheText: cacheText, loadCacheText: loadCacheText };
+  }
+  function cachedOk(id, d) {
+    if (!d || typeof d !== 'object') return false;
+    const fin = (v) => typeof v === 'number' && isFinite(v);
+    const finOrNull = (v) => v === null || typeof v === 'number';     // JSON turns NaN into null
+    if (id === 'wx') return fin(d.t) && fin(d.temp) && ['feels', 'rh', 'code', 'wind', 'dir', 'p', 'cloud', 'uv', 'rain'].every((k) => finOrNull(d[k]));
+    if (id === 'air') return fin(d.t) && fin(d.pm25) && finOrNull(d.pm10) && finOrNull(d.aqi);
+    if (id === 'tide') return Array.isArray(d.times) && Array.isArray(d.vals) && d.times.length === d.vals.length &&
+      d.times.length >= 3 && d.times.every(fin) && d.vals.every(fin);
+    if (id === 'eq') return Array.isArray(d.list) && d.list.every((q) => q && fin(q.mag) && fin(q.t) && fin(q.lat) && fin(q.lon) && typeof q.place === 'string');
+    if (id === 'kp') return Array.isArray(d.list) && d.list.length > 0 && d.list.every((r) => r && fin(r.t) && fin(r.kp));
+    return false;
+  }
+
+  // ---------------------------------------------------------------- geek helpers (pure)
+  // Calendar fields of ms as seen in a zone tzH hours east of UTC.
+  function zoneDate(ms, tzH) {
+    const d = new Date(ms + tzH * 3600000);
+    return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), hh: d.getUTCHours(), mm: d.getUTCMinutes(), ss: d.getUTCSeconds(), dow: d.getUTCDay() };
+  }
+  function ymd(z) { return z.y + '-' + String(z.m).padStart(2, '0') + '-' + String(z.d).padStart(2, '0'); }
+  function isoWeek(y, m, d) {
+    const t = new Date(Date.UTC(y, m - 1, d));
+    const dayNum = (t.getUTCDay() + 6) % 7;            // Monday = 0
+    t.setUTCDate(t.getUTCDate() - dayNum + 3);          // the Thursday of this week
+    const wy = t.getUTCFullYear();
+    const firstThu = new Date(Date.UTC(wy, 0, 4));
+    const week = 1 + Math.round(((t - firstThu) / DAY_MS - 3 + (firstThu.getUTCDay() + 6) % 7) / 7);
+    return { year: wy, week: week };
+  }
+  function dayOfYear(y, m, d) { return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(y, 0, 1)) / DAY_MS) + 1; }
+  function daysInYear(y) { return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 366 : 365; }
+  const GPS_EPOCH_S = 315964800;      // 1980-01-06 00:00:00 UTC
+  const GPS_LEAP_S = 18;              // GPS - UTC since 2017-01-01
+  function gpsWeekTow(ms) {
+    const g = Math.floor(ms / 1000) - GPS_EPOCH_S + GPS_LEAP_S;
+    return { week: Math.floor(g / 604800), tow: ((g % 604800) + 604800) % 604800 };
+  }
+  const Y2038_MS = 2147483647000;     // int32 time_t overflow: 2038-01-19 03:14:07 UTC
+  let CRC_TABLE = null;
+  function crc32(str) {
+    if (!CRC_TABLE) {
+      CRC_TABLE = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; CRC_TABLE[n] = c >>> 0; }
+    }
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < str.length; i++) c = CRC_TABLE[(c ^ str.charCodeAt(i)) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+  // 16-bit Fibonacci LFSR, taps 16 14 13 11 (x^16 + x^14 + x^13 + x^11 + 1), maximal length 65535.
+  function lfsr16Step(s) {
+    const bit = (s ^ (s >> 2) ^ (s >> 3) ^ (s >> 5)) & 1;
+    return ((s >> 1) | (bit << 15)) & 0xFFFF;
+  }
+  function bcd(n) { return ((Math.floor(n / 10) % 10) << 4) | (n % 10); }
+  function rtcTr(hh, mm, ss) { return ((bcd(hh) << 16) | (bcd(mm) << 8) | bcd(ss)) >>> 0; }
+  const ASCII_CTRL = ['NUL', 'SOH', 'STX', 'ETX', 'EOT', 'ENQ', 'ACK', 'BEL', 'BS', 'HT', 'LF', 'VT', 'FF', 'CR', 'SO', 'SI',
+    'DLE', 'DC1', 'DC2', 'DC3', 'DC4', 'NAK', 'SYN', 'ETB', 'CAN', 'EM', 'SUB', 'ESC', 'FS', 'GS', 'RS', 'US'];
+  function asciiName(n) { return n < 32 ? ASCII_CTRL[n] : (n === 127 ? 'DEL' : "'" + String.fromCharCode(n) + "'"); }
+  function hex32(v) { const h = (v >>> 0).toString(16).toUpperCase().padStart(8, '0'); return '0x' + h.slice(0, 4) + '_' + h.slice(4); }
+  function bin8(v) { const b = (v & 0xFF).toString(2).padStart(8, '0'); return '0b' + b.slice(0, 4) + '_' + b.slice(4); }
+
+  // timeapi.io answer (local time of a zone with ms) -> UTC ms, or NaN.
+  const TIME_URL = 'https://timeapi.io/api/time/current/zone?timeZone=Asia%2FBangkok';
+  function parseTimeApi(j) {
+    if (!j || j.timeZone !== 'Asia/Bangkok') return NaN;
+    const f = ['year', 'month', 'day', 'hour', 'minute', 'seconds', 'milliSeconds'].map((k) => j[k]);
+    if (!f.every((v) => Number.isInteger(v))) return NaN;
+    return Date.UTC(f[0], f[1] - 1, f[2], f[3], f[4], f[5], f[6]) - 7 * 3600000;
+  }
+  // NTP-style: the server read its clock half way through the round trip.
+  function clockOffset(t0, t1, serverMs) { return serverMs - (t0 + t1) / 2; }
+
+  // Per-day input counters (ICT day); anything malformed or from another day starts at zero.
+  function rollDaily(d, today) {
+    const fin = (v) => typeof v === 'number' && isFinite(v) && v >= 0;
+    if (!d || typeof d !== 'object' || d.date !== today || !fin(d.px) || !fin(d.clicks) || !fin(d.up) || !fin(d.down)) {
+      return { date: today, px: 0, clicks: 0, up: 0, down: 0 };
+    }
+    return { date: today, px: d.px, clicks: d.clicks, up: d.up, down: d.down };
+  }
+
+  // ---------------------------------------------------------------- state
+  const bg = document.getElementById('bg');
+  const fx = document.getElementById('fx');
+  const bctx = bg.getContext('2d');
+  const ctx = fx.getContext('2d');
+  const faderEl = document.getElementById('fader');
+  const breathEl = document.getElementById('breath');
+  const hudEl = document.getElementById('hud');
+  const helpEl = document.getElementById('help');
+  const gameEl = document.getElementById('game');
+  const gctx = gameEl.getContext('2d');
+
+  let persist = !SELFTEST;      // the self test never writes the user's settings
+  let settings = loadSettings();
+  let W = 1, H = 1, DPR = 1;
+  let viewOverride = null;      // the self test pins the viewport size
+  const mouse = { x: 0, y: 0, inside: false, seen: false };
+
+  function loadSettings() {
+    let text = null;
+    try { text = window.localStorage.getItem(SETTINGS_KEY); } catch (e) { text = null; }
+    return parseSettings(text);
+  }
+
+  function saveSettings() {
+    if (!persist) return;
+    try { window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (e) { /* storage blocked */ }
+  }
+
+  function nowS() { return performance.now() / 1000; }
+
+  // ---------------------------------------------------------------- mode 1: oscilloscope
+  const scope = (function () {
+    const CAP = 40000;
+    const PERSIST_S = 1.2;
+    const NB = 8;
+    const px = new Float32Array(CAP), py = new Float32Array(CAP), pt = new Float64Array(CAP);
+    let head = 0, count = 0;
+    let st = 0;            // scope clock, runs only in RUN
+    let phase = 0;         // time into the current sweep
+    let running = true;
+    let yPrev = 0, yNow = 0;
+    let box = { x: 0, y: 0, w: 1, h: 1 };
+
+    function sweepS() { return TDIV_MS[settings.tdiv] * 10 / 1000; }
+    function signalY() {
+      const y = mouse.seen ? mouse.y : box.y + box.h / 2;
+      return clamp(y, box.y, box.y + box.h);
+    }
+    function push(x, y, t) {
+      px[head] = x; py[head] = y; pt[head] = t;
+      head = (head + 1) % CAP;
+      if (count < CAP) count++;
+    }
+    function layout() {
+      const m = Math.round(Math.max(24, Math.min(W, H) * 0.05));
+      box = { x: m, y: m, w: W - 2 * m, h: H - 2 * m };
+    }
+    function drawGraticule() {
+      bctx.clearRect(0, 0, W, H);
+      const dx = box.w / 10, dy = box.h / 8;
+      bctx.lineWidth = 1;
+      bctx.strokeStyle = 'rgba(60, 140, 80, 0.16)';
+      bctx.setLineDash([1, 5]);
+      bctx.beginPath();
+      for (let i = 1; i < 10; i++) { const x = Math.round(box.x + i * dx) + 0.5; bctx.moveTo(x, box.y); bctx.lineTo(x, box.y + box.h); }
+      for (let j = 1; j < 8; j++) { const y = Math.round(box.y + j * dy) + 0.5; bctx.moveTo(box.x, y); bctx.lineTo(box.x + box.w, y); }
+      bctx.stroke();
+      bctx.setLineDash([]);
+      bctx.strokeStyle = 'rgba(60, 140, 80, 0.30)';
+      bctx.strokeRect(Math.round(box.x) + 0.5, Math.round(box.y) + 0.5, Math.round(box.w), Math.round(box.h));
+      // center axes with 1/5 division ticks
+      const cx = Math.round(box.x + box.w / 2) + 0.5, cy = Math.round(box.y + box.h / 2) + 0.5;
+      bctx.beginPath();
+      for (let i = 0; i <= 50; i++) { const x = Math.round(box.x + i * dx / 5) + 0.5; bctx.moveTo(x, cy - 3); bctx.lineTo(x, cy + 3); }
+      for (let j = 0; j <= 40; j++) { const y = Math.round(box.y + j * dy / 5) + 0.5; bctx.moveTo(cx - 3, y); bctx.lineTo(cx + 3, y); }
+      bctx.stroke();
+    }
+    // Add beam points from sweep time pa to pb (scope clock ta to tb), y following the mouse between frames.
+    function seg(pa, pb, ta, tb, fresh, yAt) {
+      const S = sweepS();
+      const x0 = box.x + pa / S * box.w, x1 = box.x + pb / S * box.w;
+      if (fresh) { push(NaN, 0, ta); push(x0, yAt(ta), ta); }
+      const n = Math.max(1, Math.ceil((x1 - x0) / 5));
+      for (let i = 1; i <= n; i++) {
+        const f = i / n, t = ta + (tb - ta) * f;
+        const noise = (Math.random() + Math.random() - 1) * 0.6;
+        push(x0 + (x1 - x0) * f, yAt(t) + noise, t);
+      }
+    }
+    function prune() {
+      while (count > 0) {
+        const tail = (head - count + CAP) % CAP;
+        if (st - pt[tail] > PERSIST_S) count--; else break;
+      }
+    }
+    return {
+      name: 'scope', ready: false,
+      reset() { head = 0; count = 0; phase = 0; running = true; yPrev = yNow = signalY(); this.ready = true; },
+      resized() { layout(); drawGraticule(); head = 0; count = 0; phase = 0; yPrev = yNow = signalY(); },
+      step(dt) {
+        if (!running || dt <= 0) return;
+        const S = sweepS();
+        const y0 = yPrev, y1 = signalY();
+        yPrev = y1; yNow = y1;
+        const t0 = st;
+        st += dt;
+        const yAt = (t) => y0 + (y1 - y0) * clamp((t - t0) / dt, 0, 1);
+        const total = phase + dt;
+        const wraps = Math.floor(total / S);
+        const newPhase = total - wraps * S;
+        if (wraps === 0) {
+          seg(phase, newPhase, t0, st, count === 0, yAt);
+        } else {
+          if (wraps === 1) seg(phase, S, t0, t0 + (S - phase), count === 0, yAt);
+          else seg(newPhase, S, st - S, st - newPhase, true, yAt);   // several sweeps this frame: keep the last
+          seg(0, newPhase, st - newPhase, st, true, yAt);
+        }
+        phase = newPhase;
+      },
+      draw() {
+        ctx.clearRect(0, 0, W, H);
+        prune();
+        const paths = [], lastK = new Int32Array(NB).fill(-9);
+        for (let b = 0; b < NB; b++) paths.push(new Path2D());
+        const start = (head - count + CAP) % CAP;
+        let prevValid = false, xp = 0, yp = 0;
+        for (let k = 0; k < count; k++) {
+          const i = (start + k) % CAP;
+          const x = px[i];
+          if (x !== x) { prevValid = false; continue; }
+          const y = py[i];
+          if (prevValid) {
+            const age = st - pt[i];
+            if (age <= PERSIST_S) {
+              const b = clamp(Math.floor(age / PERSIST_S * NB), 0, NB - 1);
+              if (lastK[b] !== k - 1) paths[b].moveTo(xp, yp);
+              paths[b].lineTo(x, y);
+              lastK[b] = k;
+            }
+          }
+          xp = x; yp = y; prevValid = true;
+        }
+        ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+        for (let b = NB - 1; b >= 0; b--) {
+          const a = Math.pow(1 - (b + 0.5) / NB, 1.6);
+          ctx.strokeStyle = 'rgba(40, 255, 110, ' + (a * 0.10).toFixed(3) + ')';
+          ctx.lineWidth = 6;
+          ctx.stroke(paths[b]);
+          ctx.strokeStyle = 'rgba(150, 255, 170, ' + (a * 0.85).toFixed(3) + ')';
+          ctx.lineWidth = 1.4;
+          ctx.stroke(paths[b]);
+        }
+        const S = sweepS();
+        if (running) {           // beam spot
+          const bx = box.x + phase / S * box.w;
+          const g = ctx.createRadialGradient(bx, yNow, 0, bx, yNow, 10);
+          g.addColorStop(0, 'rgba(210, 255, 220, 0.9)');
+          g.addColorStop(1, 'rgba(40, 255, 110, 0)');
+          ctx.fillStyle = g;
+          ctx.fillRect(bx - 10, yNow - 10, 20, 20);
+        }
+        // channel marker on the left edge and a small crosshair at the cursor
+        const my = signalY();
+        ctx.fillStyle = 'rgba(230, 220, 90, 0.55)';
+        ctx.beginPath(); ctx.moveTo(box.x - 10, my - 5); ctx.lineTo(box.x - 2, my); ctx.lineTo(box.x - 10, my + 5); ctx.fill();
+        if (mouse.inside) {
+          ctx.strokeStyle = 'rgba(230, 220, 90, 0.45)'; ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(mouse.x - 7, mouse.y + 0.5); ctx.lineTo(mouse.x + 8, mouse.y + 0.5);
+          ctx.moveTo(mouse.x + 0.5, mouse.y - 7); ctx.lineTo(mouse.x + 0.5, mouse.y + 8);
+          ctx.stroke();
+        }
+      },
+      click() { running = !running; if (running) yPrev = signalY(); },
+      wheel(dir) {
+        const S0 = sweepS();
+        settings.tdiv = clamp(settings.tdiv + dir, 0, TDIV_MS.length - 1);
+        phase = phase / S0 * sweepS();      // keep the beam where it is
+        saveSettings();
+      },
+      hud() {
+        const v = ((box.y + box.h / 2) - signalY()) / (box.h / 8) * VDIV_V;
+        return 'CH1 ' + (VDIV_V * 1000) + ' mV/div  ' + TDIV_MS[settings.tdiv] + ' ms/div  ' +
+          (running ? 'RUN ' : 'STOP') + '  cursor ' + (v >= 0 ? '+' : '') + v.toFixed(2) + ' V';
+      },
+      check() {
+        if (count > CAP) return 'scope: point count above capacity';
+        for (let k = 0; k < count; k++) {
+          const i = (head - count + k + CAP * 2) % CAP;
+          if (px[i] === px[i] && (!isFinite(px[i]) || !isFinite(py[i]))) return 'scope: non-finite point';
+        }
+        if (!isFinite(phase) || phase < 0 || phase > sweepS() + 1e-9) return 'scope: sweep phase out of range';
+        return '';
+      },
+      get running() { return running; },
+      get count() { return count; }
+    };
+  })();
+
+  // ---------------------------------------------------------------- mode 2: PCB router
+  const pcb = (function () {
+    const CAP = 4000, VIA_CAP = 600, FADE_S = 40, NB = 10;
+    const GRID = 2.54 * PX_PER_MM / 4;      // snap to 0.635 mm
+    const COMMIT_PX = 44;
+    const COPPER = 'rgb(201, 122, 58)';
+    let segs = [], vias = [], pads = [];
+    let ax = null, ay = null, net = 0, netLen = 0, totalSegs = 0;
+    let clock = 0;
+    let lastVia = { x: -1e9, y: -1e9, t: -1e9 };
+
+    function snap(v) { return Math.round(v / GRID) * GRID; }
+    function addSeg(x1, y1, x2, y2) {
+      if (x1 === x2 && y1 === y2) return;
+      segs.push({ x1: x1, y1: y1, x2: x2, y2: y2, wi: settings.width, born: clock });
+      netLen += Math.hypot(x2 - x1, y2 - y1) / PX_PER_MM;
+      totalSegs++;
+      if (segs.length > CAP) segs.splice(0, segs.length - CAP);
+    }
+    function route(mx, my) {
+      const c = octiCorner(ax, ay, mx, my);
+      addSeg(ax, ay, c.x, c.y);
+      addSeg(c.x, c.y, mx, my);
+      ax = mx; ay = my;
+    }
+    function startNet(x, y, withPad) {
+      net++; netLen = 0; ax = x; ay = y;
+      if (withPad) { pads.push({ x: x, y: y, born: clock }); if (pads.length > VIA_CAP) pads.shift(); }
+    }
+    function drawGrid() {
+      bctx.clearRect(0, 0, W, H);
+      const g = 2.54 * PX_PER_MM;
+      bctx.fillStyle = 'rgba(255, 255, 255, 0.07)';
+      for (let x = g / 2; x < W; x += g) for (let y = g / 2; y < H; y += g) bctx.fillRect(Math.round(x), Math.round(y), 1, 1);
+    }
+    function alphaOfAge(age) { return clamp(1 - age / FADE_S, 0, 1); }
+    return {
+      name: 'pcb', ready: false,
+      reset() { segs = []; vias = []; pads = []; ax = null; ay = null; net = 0; netLen = 0; totalSegs = 0; this.ready = true; },
+      resized() { drawGrid(); },
+      step(dt) {
+        clock += dt;
+        while (segs.length && clock - segs[0].born > FADE_S) segs.shift();
+        while (vias.length && clock - vias[0].born > FADE_S) vias.shift();
+        while (pads.length && clock - pads[0].born > FADE_S) pads.shift();
+        if (!mouse.inside || !mouse.seen) return;
+        const mx = snap(mouse.x), my = snap(mouse.y);
+        if (ax === null) { startNet(mx, my, true); return; }
+        if (Math.hypot(mx - ax, my - ay) >= COMMIT_PX) route(mx, my);
+      },
+      draw() {
+        ctx.clearRect(0, 0, W, H);
+        ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+        const nw = PCB_WIDTH_MM.length;
+        const paths = [];
+        for (let i = 0; i < NB * nw; i++) paths.push(null);
+        for (let i = 0; i < segs.length; i++) {
+          const s = segs[i];
+          const a = alphaOfAge(clock - s.born);
+          if (a <= 0) continue;
+          const b = clamp(Math.floor((1 - a) * NB), 0, NB - 1);
+          const key = b * nw + s.wi;
+          if (!paths[key]) paths[key] = new Path2D();
+          paths[key].moveTo(s.x1, s.y1);
+          paths[key].lineTo(s.x2, s.y2);
+        }
+        ctx.strokeStyle = COPPER;
+        for (let b = NB - 1; b >= 0; b--) {
+          for (let w = 0; w < nw; w++) {
+            const p = paths[b * nw + w];
+            if (!p) continue;
+            ctx.globalAlpha = Math.pow(1 - (b + 0.5) / NB, 1.3);
+            ctx.lineWidth = PCB_WIDTH_MM[w] * PX_PER_MM;
+            ctx.stroke(p);
+          }
+        }
+        for (const p of pads) {
+          ctx.globalAlpha = alphaOfAge(clock - p.born);
+          ctx.fillStyle = COPPER;
+          ctx.beginPath();
+          if (ctx.roundRect) ctx.roundRect(p.x - 8, p.y - 5.5, 16, 11, 2); else ctx.rect(p.x - 8, p.y - 5.5, 16, 11);
+          ctx.fill();
+        }
+        for (const v of vias) {
+          ctx.globalAlpha = alphaOfAge(clock - v.born);
+          ctx.fillStyle = COPPER;
+          ctx.beginPath(); ctx.arc(v.x, v.y, 4.5, 0, Math.PI * 2); ctx.fill();
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = '#000';
+          ctx.beginPath(); ctx.arc(v.x, v.y, 1.7, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+        if (mouse.inside && mouse.seen) {
+          const mx = snap(mouse.x), my = snap(mouse.y);
+          if (ax !== null) {     // rubber band of the trace being routed
+            const c = octiCorner(ax, ay, mx, my);
+            ctx.strokeStyle = 'rgba(255, 194, 122, 0.95)';
+            ctx.lineWidth = PCB_WIDTH_MM[settings.width] * PX_PER_MM;
+            ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(c.x, c.y); ctx.lineTo(mx, my); ctx.stroke();
+          }
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)'; ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(mx - 5, my - 5); ctx.lineTo(mx + 5, my + 5);
+          ctx.moveTo(mx + 5, my - 5); ctx.lineTo(mx - 5, my + 5);
+          ctx.stroke();
+        }
+      },
+      click() {
+        if (!mouse.seen) return;
+        const mx = snap(mouse.x), my = snap(mouse.y);
+        if (Math.hypot(mx - lastVia.x, my - lastVia.y) < 8 && clock - lastVia.t < 0.5) return;  // double-click
+        if (ax === null) startNet(mx, my, false);
+        route(mx, my);
+        vias.push({ x: mx, y: my, born: clock });
+        if (vias.length > VIA_CAP) vias.shift();
+        lastVia = { x: mx, y: my, t: clock };
+        startNet(mx, my, false);
+      },
+      leave() { ax = null; ay = null; },
+      wheel(dir) { settings.width = clamp(settings.width + dir, 0, PCB_WIDTH_MM.length - 1); saveSettings(); },
+      hud() {
+        return 'NET ' + Math.max(net, 1) + '  W ' + PCB_WIDTH_MM[settings.width].toFixed(2) + ' mm  L ' +
+          netLen.toFixed(1) + ' mm  SEG ' + segs.length;
+      },
+      check() {
+        if (segs.length > CAP) return 'pcb: segment count above cap';
+        if (vias.length > VIA_CAP || pads.length > VIA_CAP) return 'pcb: via or pad count above cap';
+        for (const s of segs) {
+          if (![s.x1, s.y1, s.x2, s.y2].every(isFinite)) return 'pcb: non-finite segment';
+          const dx = Math.abs(s.x2 - s.x1), dy = Math.abs(s.y2 - s.y1);
+          if (dx > 1e-6 && dy > 1e-6 && Math.abs(dx - dy) > 1e-6) return 'pcb: segment not at 0/45/90 degrees';
+        }
+        return '';
+      },
+      get segCount() { return segs.length; },
+      get totalSegs() { return totalSegs; }
+    };
+  })();
+
+  // ---------------------------------------------------------------- mode 3: electron field
+  const field = (function () {
+    const MAX_N = 2500, SOFT2 = 40 * 40, K = 4e6, VMAX = 900, DAMP = 0.9, NB = 5;
+    const COLORS = ['rgba(40, 70, 170, 0.55)', 'rgba(55, 110, 210, 0.65)', 'rgba(80, 160, 240, 0.75)',
+      'rgba(140, 205, 255, 0.85)', 'rgba(215, 240, 255, 0.95)'];
+    let n = 0, X = null, Y = null, VX = null, VY = null;
+
+    function spawn() {
+      n = clamp(Math.floor(W * H / 1500), 200, MAX_N);
+      X = new Float32Array(n); Y = new Float32Array(n); VX = new Float32Array(n); VY = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        X[i] = Math.random() * W; Y[i] = Math.random() * H;
+        VX[i] = (Math.random() - 0.5) * 30; VY[i] = (Math.random() - 0.5) * 30;
+      }
+    }
+    return {
+      name: 'field', ready: false,
+      reset() { spawn(); this.ready = true; },
+      resized() {
+        bctx.clearRect(0, 0, W, H);
+        const want = clamp(Math.floor(W * H / 1500), 200, MAX_N);
+        if (!X || Math.abs(want - n) > 0.2 * n) { spawn(); return; }   // e.g. entering full screen
+        for (let i = 0; i < n; i++) { X[i] = ((X[i] % W) + W) % W; Y[i] = ((Y[i] % H) + H) % H; }
+      },
+      step(dt) {
+        if (!X) spawn();
+        const force = mouse.inside && mouse.seen;
+        const q = CHARGE_NC[settings.charge] * (settings.attract ? 1 : -1) * K;
+        const damp = Math.exp(-DAMP * dt);
+        const jitter = 50 * Math.sqrt(dt);
+        const mx = mouse.x, my = mouse.y;
+        for (let i = 0; i < n; i++) {
+          let vx = VX[i], vy = VY[i];
+          if (force) {
+            const dx = mx - X[i], dy = my - Y[i];
+            const r2 = dx * dx + dy * dy + SOFT2;
+            const inv = q / (r2 * Math.sqrt(r2));
+            vx += dx * inv * dt; vy += dy * inv * dt;
+          }
+          vx = vx * damp + (Math.random() - 0.5) * jitter;
+          vy = vy * damp + (Math.random() - 0.5) * jitter;
+          const sp = Math.hypot(vx, vy);
+          if (sp > VMAX) { vx *= VMAX / sp; vy *= VMAX / sp; }
+          let x = X[i] + vx * dt, y = Y[i] + vy * dt;
+          if (x < 0) x += W; else if (x >= W) x -= W;
+          if (y < 0) y += H; else if (y >= H) y -= H;
+          X[i] = x; Y[i] = y; VX[i] = vx; VY[i] = vy;
+        }
+      },
+      draw() {
+        ctx.clearRect(0, 0, W, H);
+        if (!X) return;
+        const paths = [];
+        for (let b = 0; b < NB; b++) paths.push(new Path2D());
+        for (let i = 0; i < n; i++) {
+          const vx = VX[i], vy = VY[i], sp = Math.hypot(vx, vy);
+          const b = clamp(Math.floor(sp / 110), 0, NB - 1);
+          const p = paths[b];
+          if (sp < 20) { p.moveTo(X[i], Y[i]); p.lineTo(X[i] + 0.8, Y[i] + 0.8); }
+          else { p.moveTo(X[i] - vx * 0.035, Y[i] - vy * 0.035); p.lineTo(X[i], Y[i]); }
+        }
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.lineCap = 'round'; ctx.lineWidth = 1.3;
+        for (let b = 0; b < NB; b++) { ctx.strokeStyle = COLORS[b]; ctx.stroke(paths[b]); }
+        ctx.globalCompositeOperation = 'source-over';
+        if (mouse.inside && mouse.seen) {     // the cursor is the charge: + attracts electrons, - repels
+          const pos = settings.attract;
+          const c = pos ? '255, 170, 90' : '120, 190, 255';
+          const g = ctx.createRadialGradient(mouse.x, mouse.y, 0, mouse.x, mouse.y, 40);
+          g.addColorStop(0, 'rgba(' + c + ', 0.22)');
+          g.addColorStop(1, 'rgba(' + c + ', 0)');
+          ctx.fillStyle = g;
+          ctx.fillRect(mouse.x - 40, mouse.y - 40, 80, 80);
+          ctx.strokeStyle = 'rgba(' + c + ', 0.8)'; ctx.lineWidth = 1.2;
+          ctx.beginPath(); ctx.arc(mouse.x, mouse.y, 8, 0, Math.PI * 2);
+          ctx.moveTo(mouse.x - 4, mouse.y); ctx.lineTo(mouse.x + 4, mouse.y);
+          if (pos) { ctx.moveTo(mouse.x, mouse.y - 4); ctx.lineTo(mouse.x, mouse.y + 4); }
+          ctx.stroke();
+        }
+      },
+      click() { settings.attract = !settings.attract; saveSettings(); },
+      wheel(dir) { settings.charge = clamp(settings.charge + dir, 0, CHARGE_NC.length - 1); saveSettings(); },
+      hud() {
+        const q = CHARGE_NC[settings.charge];
+        return 'Q = ' + (settings.attract ? '+' : '-') + q.toFixed(1) + ' nC  ' +
+          (settings.attract ? 'ATTRACT' : 'REPEL  ') + '  N ' + n;
+      },
+      check() {
+        if (n > MAX_N) return 'field: particle count above cap';
+        for (let i = 0; i < n; i++) {
+          if (!isFinite(X[i]) || !isFinite(Y[i]) || !isFinite(VX[i]) || !isFinite(VY[i])) return 'field: non-finite particle';
+          if (X[i] < 0 || X[i] > W || Y[i] < 0 || Y[i] > H) return 'field: particle outside the screen';
+          if (Math.hypot(VX[i], VY[i]) > VMAX * 1.0001 + 1) return 'field: speed above cap';
+        }
+        return '';
+      },
+      get count() { return n; }
+    };
+  })();
+
+  const MODES = { scope: scope, pcb: pcb, field: field };
+  let current = scope;
+
+  // ---------------------------------------------------------------- trace runner (top-right mini game)
+  // An electron rides a copper trace and hops over vias and parts. Autopilot plays whenever nobody does;
+  // Space, Arrow Up or a click on the strip takes over at once, 5 s without a jump hands it back.
+  // Physics runs in fixed 1/240 s substeps, so the autopilot's look-ahead matches what really happens.
+  const RUN = Object.freeze({
+    H: 110, GY: 96, R: 4, PX_FRAC: 0.15, SUB: 1 / 240, DECIDE: 4,
+    G: 1500, G_HOLD: 550, V0: 300, HOLD_MAX: 0.18,
+    BASE: 120, MAX: 300, RAMP_S: 90, HANDBACK_S: 5, FLASH_S: 0.5, BUFFER_S: 0.1,
+    PX_PER_MM: 10, MARGIN: 1.5, LOOK_S: 0.9, FIRST_GAP: 120
+  });
+  const RUN_KEY = 'black-magical-screen.game.v1';
+  // w = width, h = top above the trace, b = bottom (sparks float), wt = spawn weight, from = run seconds
+  const RUN_TYPES = Object.freeze({
+    via: { w: 10, h: 10, wt: 3, from: 0 },
+    r0603: { w: 14, h: 9, wt: 3, from: 0 },
+    c0805: { w: 18, h: 11, wt: 2, from: 0 },
+    sot23: { w: 16, h: 16, wt: 2, from: 5 },
+    viapair: { w: 26, h: 10, wt: 1.5, from: 8 },
+    soic: { w: 30, h: 18, wt: 1.5, from: 12 },
+    ecap: { w: 14, h: 28, wt: 1, from: 20 },
+    spark: { w: 18, h: 40, b: 24, wt: 1.2, from: 45 }
+  });
+
+  // Heights (bottom of the electron above the trace) for each substep of one jump, until it lands.
+  function jumpTable(holdS) {
+    const out = [];
+    let h = 0, vy = RUN.V0, ht = 0;
+    for (let k = 0; k < 4000; k++) {
+      const hold = ht < holdS;
+      vy -= (hold && vy > 0 ? RUN.G_HOLD : RUN.G) * RUN.SUB;
+      if (hold) ht += RUN.SUB;
+      h += vy * RUN.SUB;
+      if (h <= 0) break;
+      out.push(h);
+    }
+    return out;
+  }
+  const JUMP_SHORT = jumpTable(0);
+  const JUMP_LONG = jumpTable(RUN.HOLD_MAX);
+  const AIR_LONG_S = (JUMP_LONG.length + 1) * RUN.SUB;
+
+  // Circle (electron) against a rectangle in trace coordinates; m > 0 grows the circle, m < 0 forgives.
+  function runHit(ex, eh, x0, x1, b, t, m) {
+    const cy = eh + RUN.R;
+    const dx = ex - clamp(ex, x0, x1), dy = cy - clamp(cy, b, t);
+    const r = RUN.R + m;
+    return dx * dx + dy * dy < r * r;
+  }
+  // Horizontal distance the long jump stays clear above a top height, at a speed.
+  function runClearDist(top, speed) {
+    let n = 0;
+    for (const h of JUMP_LONG) if (h >= top + RUN.MARGIN + 0.5) n++;
+    return n * RUN.SUB * speed;
+  }
+  function runGroupOk(group, speed) {
+    const span = group[group.length - 1].x1 - group[0].x0;
+    let top = 0;
+    for (const o of group) top = Math.max(top, o.t);
+    const slack = 2 * speed * RUN.DECIDE * RUN.SUB + 4;    // the take-off window spans at least two decisions
+    return span + 2 * (RUN.R + RUN.MARGIN) + slack <= runClearDist(top, speed);
+  }
+  function parseRunBest(text) {
+    try {
+      const o = JSON.parse(text);
+      const b = o && typeof o === 'object' ? o.best : NaN;
+      return Number.isInteger(b) && b >= 0 && b < 1e9 ? b : 0;
+    } catch (e) { return 0; }
+  }
+  function hex16(n) { return '0x' + Math.max(0, Math.floor(n)).toString(16).toUpperCase().padStart(4, '0'); }
+
+  function makeRunner(opts) {
+    const rng = opts.rng || Math.random;
+    const onBest = opts.onBest || null;
+    const s = {
+      width: opts.width || 400, px: 0, gt: 0, k: 0, acc: 0,
+      runT: 0, dist: 0, scroll: 0, speed: RUN.BASE, h: 0, vy: 0, grounded: true, holdT: 0, autoHold: 0,
+      held: false, bufferT: 0, obs: [], toNext: RUN.FIRST_GAP,
+      human: false, lastPressT: -Infinity, humanFrom: 0, best: opts.best || 0,
+      crashes: 0, flashT: 0, spawned: 0, gapBad: 0, trail: []
+    };
+    s.px = Math.round(s.width * RUN.PX_FRAC);
+
+    function humanScore() { return Math.floor((s.dist - s.humanFrom) / RUN.PX_PER_MM); }
+    function recordBest() {
+      if (!s.human) return;
+      const sc = humanScore();
+      if (sc > s.best) { s.best = sc; if (onBest) onBest(sc); }
+    }
+    function restart() {
+      s.runT = 0; s.dist = 0; s.speed = RUN.BASE; s.obs = []; s.toNext = RUN.FIRST_GAP;
+      s.h = 0; s.vy = 0; s.grounded = true; s.holdT = 0; s.bufferT = 0; s.humanFrom = 0;
+    }
+    function takeoff(holdS) {
+      s.grounded = false; s.vy = RUN.V0; s.holdT = 0; s.autoHold = holdS;
+    }
+    function mk(name, x) {
+      const T = RUN_TYPES[name];
+      return { type: name, x0: x, x1: x + T.w, b: T.b || 0, t: T.h };
+    }
+    function pick(allowSpark) {
+      let sum = 0;
+      const names = [];
+      for (const n in RUN_TYPES) {
+        if (s.runT < RUN_TYPES[n].from || (n === 'spark' && !allowSpark)) continue;
+        names.push(n); sum += RUN_TYPES[n].wt;
+      }
+      let r = rng() * sum;
+      for (const n of names) { r -= RUN_TYPES[n].wt; if (r <= 0) return n; }
+      return names[names.length - 1];
+    }
+    function spawn() {
+      const sp = s.speed, x = s.width + 2;
+      let prevEnd = -Infinity;
+      for (const o of s.obs) prevEnd = Math.max(prevEnd, o.x1);
+      if (x - prevEnd < sp * AIR_LONG_S) s.gapBad++;           // the self test checks this stays 0
+      const first = pick(true);
+      const group = [mk(first, x)];
+      if (first !== 'spark') {
+        if (s.runT > 15 && rng() < 0.3) group.push(mk(pick(false), group[0].x1 + 4 + rng() * 10));
+        while (!runGroupOk(group, sp)) {
+          if (group.length > 1) group.pop(); else { group[0] = mk('via', x); break; }
+        }
+      }
+      for (const o of group) s.obs.push(o);
+      s.spawned++;
+      const span = group[group.length - 1].x1 - group[0].x0;
+      s.toNext = span + sp * (AIR_LONG_S + 0.35) + 2 * RUN.R + rng() * sp * 0.9;
+    }
+    // Would a jump with this table, started after `delay` substeps, get past the nearest ground group?
+    function clears(tab, delay, near) {
+      const m = RUN.MARGIN, R = RUN.R, step = s.speed * RUN.SUB;
+      const endK = Math.max(delay + tab.length + 12, Math.ceil((near.x1 + R + m - s.px) / step) + 1);
+      for (let k = 0; k < endK; k++) {
+        const j = k - delay;
+        const h = j < 0 || j >= tab.length ? 0 : tab[j];
+        const sh = step * (k + 1);
+        for (const o of s.obs) {
+          const x0 = o.x0 - sh, x1 = o.x1 - sh;
+          if (x1 < s.px - R - m || x0 > s.px + R + m) continue;
+          if (runHit(s.px, h, x0, x1, o.b, o.t, m)) return false;
+        }
+      }
+      return true;
+    }
+    // Take the last moment a jump still clears: jumping early can land on the parts.
+    function autopilot() {
+      let near = null;
+      for (const o of s.obs) {
+        if (o.b !== 0 || o.x1 < s.px - RUN.R - RUN.MARGIN) continue;
+        if (!near || o.x0 < near.x0) near = o;
+      }
+      if (!near) return;
+      if ((near.x0 - (s.px + RUN.R + RUN.MARGIN)) / s.speed > RUN.LOOK_S) return;
+      for (const opt of [[JUMP_SHORT, 0], [JUMP_LONG, RUN.HOLD_MAX]]) {
+        if (clears(opt[0], 0, near) && !clears(opt[0], RUN.DECIDE, near)) { takeoff(opt[1]); return; }
+      }
+      if (near.x0 - s.speed * RUN.SUB * (RUN.DECIDE + 1) <= s.px + RUN.R + RUN.MARGIN) takeoff(RUN.HOLD_MAX);
+    }
+    function handBack() { recordBest(); s.human = false; s.held = false; }
+    function sub() {
+      const dt = RUN.SUB;
+      s.gt += dt; s.runT += dt;
+      s.speed = RUN.BASE + (RUN.MAX - RUN.BASE) * Math.min(1, s.runT / RUN.RAMP_S);
+      if (s.human && s.grounded && s.gt - s.lastPressT > RUN.HANDBACK_S) handBack();
+      if (s.grounded) {
+        if (s.human) { if (s.bufferT > 0) { takeoff(RUN.HOLD_MAX); s.bufferT = 0; } }
+        else if (s.k % RUN.DECIDE === 0) autopilot();
+      }
+      s.k++;
+      if (s.bufferT > 0) s.bufferT -= dt;
+      if (!s.grounded) {
+        const hold = (s.human ? s.held : true) && s.holdT < (s.human ? RUN.HOLD_MAX : s.autoHold);
+        s.vy -= (hold && s.vy > 0 ? RUN.G_HOLD : RUN.G) * dt;
+        if (hold) s.holdT += dt;
+        s.h += s.vy * dt;
+        if (s.h <= 0) { s.h = 0; s.vy = 0; s.grounded = true; }
+      }
+      const step = s.speed * dt;
+      s.dist += step; s.scroll += step;
+      for (const o of s.obs) { o.x0 -= step; o.x1 -= step; }
+      for (const o of s.obs) {
+        if (runHit(s.px, s.h, o.x0, o.x1, o.b, o.t, -1)) {
+          s.crashes++; s.flashT = RUN.FLASH_S;
+          recordBest(); restart();
+          return;
+        }
+      }
+      if (s.obs.length && s.obs[0].x1 < -12) s.obs = s.obs.filter((o) => o.x1 >= -12);
+      s.toNext -= step;
+      if (s.toNext <= 0) spawn();
+    }
+    function step(dt) {
+      s.flashT = Math.max(0, s.flashT - dt);
+      s.acc = Math.min(s.acc + dt, 0.1);
+      while (s.acc >= RUN.SUB) { sub(); s.acc -= RUN.SUB; }
+      s.trail.push(s.h);
+      if (s.trail.length > 7) s.trail.shift();
+    }
+    function press() {
+      if (!s.human) { s.human = true; s.humanFrom = s.dist; }
+      s.lastPressT = s.gt;
+      s.held = true;
+      if (s.grounded) takeoff(RUN.HOLD_MAX); else s.bufferT = RUN.BUFFER_S;
+    }
+    function release() {
+      s.held = false;
+      if (!s.grounded) s.holdT = RUN.HOLD_MAX;     // no second boost in the same jump
+    }
+    function setWidth(w) { s.width = w; s.px = Math.round(w * RUN.PX_FRAC); }
+    return { st: s, step: step, press: press, release: release, setWidth: setWidth, humanScore: humanScore };
+  }
+
+  function drawPart(c, o, now) {
+    const GY = RUN.GY, x0 = o.x0, w = o.x1 - o.x0, top = GY - o.t;
+    const via = (cx) => {
+      c.beginPath(); c.arc(cx, GY - 5, 4.2, 0, Math.PI * 2);
+      c.strokeStyle = '#b07a42'; c.lineWidth = 2; c.stroke();
+      c.beginPath(); c.arc(cx, GY - 5, 1.5, 0, Math.PI * 2); c.fillStyle = '#000'; c.fill();
+    };
+    switch (o.type) {
+      case 'via': via(x0 + 5); break;
+      case 'viapair': via(x0 + 5); via(x0 + 21); break;
+      case 'r0603': case 'c0805':
+        c.fillStyle = '#7d868c'; c.fillRect(x0, top + 1, 3, o.t - 1); c.fillRect(x0 + w - 3, top + 1, 3, o.t - 1);
+        c.fillStyle = o.type === 'r0603' ? '#22292d' : '#6b5a3c'; c.fillRect(x0 + 3, top, w - 6, o.t);
+        break;
+      case 'sot23':
+        c.fillStyle = '#7d868c'; c.fillRect(x0 + 2, GY - 5, 2, 5); c.fillRect(x0 + w - 4, GY - 5, 2, 5);
+        c.fillStyle = '#1c2226'; c.fillRect(x0, top, w, o.t - 5);
+        break;
+      case 'soic':
+        c.fillStyle = '#7d868c';
+        for (let i = 0; i < 4; i++) c.fillRect(x0 + 3 + i * 7, GY - 5, 2, 5);
+        c.fillStyle = '#1c2226'; c.fillRect(x0, top, w, o.t - 5);
+        c.fillStyle = '#3d474d'; c.beginPath(); c.arc(x0 + 4, top + 3.5, 1.3, 0, Math.PI * 2); c.fill();
+        break;
+      case 'ecap':
+        c.fillStyle = '#7d868c'; c.fillRect(x0 + 3, GY - 3, 1.5, 3); c.fillRect(x0 + w - 4.5, GY - 3, 1.5, 3);
+        c.fillStyle = '#2b3a4f'; c.fillRect(x0, top + 2, w, o.t - 5);
+        c.fillStyle = '#9aa5ad'; c.fillRect(x0, top, w, 3);
+        c.fillStyle = '#56677c'; c.fillRect(x0 + w - 4, top + 3, 3, o.t - 6);
+        break;
+      case 'spark': {
+        const yb = GY - o.b, yt = GY - o.t, n = 5;
+        c.beginPath();
+        for (let i = 0; i <= n; i++) {
+          const f = i / n, jit = i === 0 || i === n ? 0 : Math.sin(now * 37 + i * 2.1 + x0) * 4;
+          const px = x0 + w * f + jit, py = yt + (yb - yt) * f;
+          if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+        }
+        c.strokeStyle = 'rgba(224, 200, 96, 0.25)'; c.lineWidth = 4; c.stroke();
+        c.strokeStyle = '#e0c860'; c.lineWidth = 1.4; c.stroke();
+        break;
+      }
+    }
+  }
+
+  function drawRunner(c, s, w, now) {
+    const H = RUN.H, GY = RUN.GY, R = RUN.R;
+    c.clearRect(0, 0, w, H);
+    c.fillStyle = 'rgba(0, 0, 0, 0.55)'; c.fillRect(0, 0, w, H);
+    c.fillStyle = '#16261c';                         // board dot grid, slower parallax
+    const off = (s.scroll * 0.35) % 12;
+    for (let y = 30; y < GY - 4; y += 12) for (let x = -off; x < w; x += 12) c.fillRect(Math.round(x), y, 1, 1);
+    c.fillStyle = '#8a5a2e'; c.fillRect(0, GY, w, 3);                       // the trace it rides
+    for (const o of s.obs) if (o.x1 > -2 && o.x0 < w + 2) drawPart(c, o, now);
+    for (let i = 0; i < s.trail.length - 1; i++) {                          // trail, oldest faintest
+      const a = (i + 1) / s.trail.length;
+      c.fillStyle = 'rgba(127, 220, 255, ' + (0.18 * a).toFixed(3) + ')';
+      c.beginPath(); c.arc(s.px - (s.trail.length - 1 - i) * 5, GY - s.trail[i] - R, R * (0.5 + 0.4 * a), 0, Math.PI * 2); c.fill();
+    }
+    const ey = GY - s.h - R;
+    const g = c.createRadialGradient(s.px, ey, 0, s.px, ey, 13);
+    g.addColorStop(0, 'rgba(127, 220, 255, 0.40)'); g.addColorStop(1, 'rgba(127, 220, 255, 0)');
+    c.fillStyle = g; c.beginPath(); c.arc(s.px, ey, 13, 0, Math.PI * 2); c.fill();
+    c.fillStyle = '#7fdcff'; c.beginPath(); c.arc(s.px, ey, R, 0, Math.PI * 2); c.fill();
+    c.fillStyle = '#e8fbff'; c.beginPath(); c.arc(s.px, ey, 1.5, 0, Math.PI * 2); c.fill();
+    const score = s.human ? Math.floor((s.dist - s.humanFrom) / RUN.PX_PER_MM) : Math.floor(s.dist / RUN.PX_PER_MM);
+    const who = s.human ? 'YOU ' : 'AUTO';
+    const text = 'TRACE RUNNER  ' + who + '  ' + hex16(score) + ' mm  v ' + (s.speed / RUN.BASE).toFixed(1) + '  best ' + hex16(s.best);
+    const fs = Math.min(11, Math.floor((w - 14) / (text.length * 0.56) * 4) / 4);
+    c.font = fs + 'px Consolas, "Cascadia Mono", "Courier New", monospace';
+    c.textBaseline = 'alphabetic';
+    c.fillStyle = '#5f8f6a'; c.fillText(text, 7, 15);
+    if (s.human) { c.fillStyle = '#a8e0b4'; c.fillText(who, 7 + c.measureText('TRACE RUNNER  ').width, 15); }
+    c.font = '9px Consolas, "Cascadia Mono", "Courier New", monospace';
+    c.fillStyle = '#2f4a3a'; c.fillText('space / up / click: jump   hold: higher   G: hide', 7, H - 2);
+    if (s.flashT > 0) {
+      const a = s.flashT / RUN.FLASH_S;
+      c.fillStyle = 'rgba(255, 110, 60, ' + (0.22 * a).toFixed(3) + ')'; c.fillRect(0, 0, w, H);
+      c.font = '13px Consolas, "Cascadia Mono", "Courier New", monospace';
+      c.fillStyle = 'rgba(255, 170, 90, ' + a.toFixed(3) + ')';
+      c.fillText('SHORT!', w / 2 - 22, 52);
+    }
+  }
+
+  const runner = makeRunner({ width: 400, best: loadRunBest(), onBest: saveRunBest });
+  function loadRunBest() {
+    try { return parseRunBest(window.localStorage.getItem(RUN_KEY)); } catch (e) { return 0; }
+  }
+  function saveRunBest(best) {
+    if (!persist) return;
+    try { window.localStorage.setItem(RUN_KEY, JSON.stringify({ best: best })); } catch (e) { /* storage blocked */ }
+  }
+
+  // ---------------------------------------------------------------- canvas and mode switching
+  function resize() {
+    DPR = window.devicePixelRatio || 1;
+    W = viewOverride ? viewOverride.w : window.innerWidth;
+    H = viewOverride ? viewOverride.h : window.innerHeight;
+    for (const c of [bg, fx]) {
+      c.width = Math.max(1, Math.round(W * DPR));
+      c.height = Math.max(1, Math.round(H * DPR));
+    }
+    bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    if (!current.ready) current.reset();
+    current.resized();
+    layoutInfo();
+    layoutGame();
+  }
+
+  function setMode(name, save) {
+    if (!Object.prototype.hasOwnProperty.call(MODES, name)) return false;
+    current = MODES[name];
+    settings.mode = name;
+    if (save) saveSettings();
+    bctx.clearRect(0, 0, W, H);
+    ctx.clearRect(0, 0, W, H);
+    if (!current.ready) current.reset();
+    current.resized();
+    return true;
+  }
+
+  // ---------------------------------------------------------------- wake lock
+  let wakeSentinel = null;
+  let wakeState = 'off';
+  async function applyWake() {
+    if (!('wakeLock' in navigator)) { wakeState = settings.wake ? 'unsupported' : 'off'; return; }
+    if (settings.wake) {
+      if (wakeSentinel) { wakeState = 'on'; return; }
+      try {
+        wakeSentinel = await navigator.wakeLock.request('screen');
+        wakeState = 'on';
+        wakeSentinel.addEventListener('release', () => { wakeSentinel = null; wakeState = settings.wake ? 'waiting' : 'off'; });
+      } catch (e) {
+        wakeSentinel = null;
+        wakeState = 'denied';
+      }
+    } else {
+      const s = wakeSentinel;
+      wakeSentinel = null;
+      wakeState = 'off';
+      if (s) { try { await s.release(); } catch (e) { /* already released */ } }
+    }
+  }
+
+  // ---------------------------------------------------------------- info panel (top-left)
+  const GEO_CACHE_KEY = 'black-magical-screen.geo.v1';
+  const OFFLINE = params.has('offline');
+  const INFO_LINE_W = 78;
+  const INFO_LINES = 36;
+  const DAILY_KEY = 'black-magical-screen.daily.v1';
+  const infoEl = document.getElementById('info');
+  const clockBigEl = infoEl.querySelector('.big');
+  const clockSideEl = infoEl.querySelector('.side');
+  const infoTxtEl = infoEl.querySelector('.txt');
+  const geo = makeGeo();
+  const session = { openAt: Date.now(), activeS: 0, idleS: 0 };
+  let infoCharRatio = 0;
+  let infoTooSmall = false;
+  let lastInfoHtml = '';
+  let lastClockText = '';
+
+  // ---- clock sync against timeapi.io (time.is forbids use from scripts)
+  const TIME_EVERY_S = 1800;
+  const timeSync = { offset: 0, rtt: NaN, at: 0, nextAt: 0, fails: 0, inflight: false };
+  function tickTimeSync(nowMs, active, fetchFn) {
+    if (!active || timeSync.inflight || nowMs < timeSync.nextAt) return false;
+    timeSync.inflight = true;
+    // Three readings, keep the one with the shortest round trip: its midpoint is the least uncertain (+- rtt/2).
+    Promise.resolve().then(async () => {
+      let best = null;
+      for (let i = 0; i < 3; i++) {
+        try {
+          const t0 = Date.now();
+          const j = await fetchFn(TIME_URL);
+          const t1 = Date.now();
+          const server = parseTimeApi(j);
+          if (isFinite(server) && t1 - t0 <= 5000 && (!best || t1 - t0 < best.rtt)) best = { off: clockOffset(t0, t1, server), rtt: t1 - t0, at: t1 };
+        } catch (e) { /* try the next reading */ }
+      }
+      if (!best || Math.abs(best.off) > DAY_MS) throw new Error('no usable reading');
+      timeSync.offset = best.off; timeSync.rtt = best.rtt; timeSync.at = best.at; timeSync.fails = 0;
+      timeSync.nextAt = nowMs + TIME_EVERY_S * 1000;
+    }).catch(() => {
+      timeSync.fails++;
+      timeSync.nextAt = nowMs + Math.min(GEO_BACKOFF_MAX_S, 60 * Math.pow(2, timeSync.fails - 1)) * 1000;
+    }).then(() => { timeSync.inflight = false; });
+    return true;
+  }
+  function trueNow() { return Date.now() + timeSync.offset; }
+
+  // ---- browser and system facts (read once, async parts filled in when they arrive)
+  const sys = { os: 'n/a', browser: 'n/a', battery: null, fpsDt: 1 / 60 };
+  function collectSys() {
+    const uad = navigator.userAgentData;
+    const brandOf = (list) => {
+      const pick = (list || []).find((b) => /Edge|Chrome|Opera|Brave/.test(b.brand)) || (list || []).find((b) => !/Not.?A.?Brand|Chromium/.test(b.brand));
+      return pick ? pick.brand.replace('Microsoft ', '').replace('Google ', '') + ' ' + pick.version : 'n/a';
+    };
+    if (uad) {
+      sys.os = uad.platform || 'n/a';
+      sys.browser = brandOf(uad.brands);
+      if (uad.getHighEntropyValues) {
+        uad.getHighEntropyValues(['platformVersion', 'architecture', 'bitness', 'fullVersionList']).then((h) => {
+          let os = uad.platform;
+          if (os === 'Windows' && h.platformVersion) os += parseInt(h.platformVersion, 10) >= 13 ? ' 11' : ' 10';
+          if (h.architecture) os += ' ' + (h.architecture === 'x86' && h.bitness === '64' ? 'x64' : h.architecture + (h.bitness || ''));
+          sys.os = os;
+          if (h.fullVersionList) sys.browser = brandOf(h.fullVersionList.map((b) => ({ brand: b.brand, version: b.version.split('.').slice(0, 2).join('.') })));
+        }).catch(() => {});
+      }
+    } else {
+      sys.os = navigator.platform || 'n/a';
+      const m = navigator.userAgent.match(/(Firefox|Edg|Chrome|Safari)\/([\d.]+)/);
+      sys.browser = m ? m[1].replace('Edg', 'Edge') + ' ' + m[2].split('.')[0] : 'n/a';
+    }
+    if (navigator.getBattery) {
+      navigator.getBattery().then((b) => {
+        const upd = () => { sys.battery = { level: b.level, charging: b.charging }; };
+        upd();
+        b.addEventListener('levelchange', upd);
+        b.addEventListener('chargingchange', upd);
+      }).catch(() => {});
+    }
+  }
+
+  // ---- input statistics
+  const input = { speed: 0, peak: 0, lastX: NaN, lastY: NaN, lastTs: 0, daily: rollDaily(null, ''), dirty: false, savedAt: 0 };
+  function todayIct() { return ymd(zoneDate(Date.now(), SITE.tzH)); }
+  function loadDaily() {
+    let d = null;
+    try { d = JSON.parse(window.localStorage.getItem(DAILY_KEY)); } catch (e) { d = null; }
+    input.daily = rollDaily(d, todayIct());
+  }
+  function saveDaily(force) {
+    if (!persist || !input.dirty || (!force && Date.now() - input.savedAt < 10000)) return;
+    try { window.localStorage.setItem(DAILY_KEY, JSON.stringify(input.daily)); } catch (e) { /* storage blocked */ }
+    input.dirty = false; input.savedAt = Date.now();
+  }
+  function noteMove(x, y, tsMs) {
+    input.daily = rollDaily(input.daily, todayIct());
+    if (isFinite(input.lastX)) {
+      const d = Math.hypot(x - input.lastX, y - input.lastY);
+      const dt = (tsMs - input.lastTs) / 1000;
+      input.daily.px += d;
+      input.dirty = true;
+      if (dt > 0.001) {
+        input.speed = input.speed * 0.8 + (d / dt) * 0.2;
+        input.peak = Math.max(input.peak, input.speed);
+      }
+    }
+    input.lastX = x; input.lastY = y; input.lastTs = tsMs;
+  }
+  function noteCount(key) { input.daily = rollDaily(input.daily, todayIct()); input.daily[key]++; input.dirty = true; }
+  let lfsr = 0xACE1, lfsrSec = 0;
+
+  // Checked facts, one shown per minute.
+  const NUGGETS = [
+    'UART 115200 8N1: 10 bits per byte = 86.8 us per byte',
+    'UART 9600 8N1: 1.042 ms per byte',
+    'LIN 19.2 kbit/s: bit time 52.08 us',
+    'CAN 500 kbit/s: bit time 2 us; CAN FD data 2 Mbit/s: 500 ns',
+    'CAN IDs: standard 11 bit, extended 29 bit',
+    'I2C: 100 kHz standard, 400 kHz fast, 1 MHz fast-mode plus',
+    'CRC-8/SAE-J1850: poly 0x1D init 0xFF xorout 0xFF, check 0x4B',
+    'CRC-16/CCITT-FALSE: poly 0x1021 init 0xFFFF, check 0x29B1',
+    'CRC-16/MODBUS: poly 0x8005 (refl 0xA001) init 0xFFFF, check 0x4B37',
+    'CRC-32: poly 0x04C11DB7 (refl 0xEDB88320), check 0xCBF43926',
+    'IEEE 754: 1.0f = 0x3F800000, -2.0f = 0xC0000000, 0.1f = 0x3DCCCCCD',
+    'LIN PID: P0 = ID0^ID1^ID2^ID4, P1 = !(ID1^ID3^ID4^ID5)',
+    'LIN 2.x enhanced checksum covers the PID; classic covers data only',
+    'E12: 10 12 15 18 22 27 33 39 47 56 68 82',
+    'Color code: 0 black 1 brown 2 red 3 orange 4 yellow 5 green 6 blue 7 violet',
+    'RC: tau = R*C; 1 tau = 63.2 %, 5 tau = 99.3 %',
+    'dBm: 0 dBm = 1 mW, 10 dBm = 10 mW, 30 dBm = 1 W',
+    'kT/q at 25 C = 25.7 mV',
+    'Elementary charge e = 1.602176634e-19 C (exact)',
+    'Copper resistivity 1.68e-8 ohm*m at 20 C; 1 oz copper = 35 um',
+    '100 mil = 2.54 mm; 1 mil = 25.4 um',
+    'Cortex-M: vector word 0 = initial SP, word 1 = Reset handler',
+    'Cortex-M exceptions: 1 Reset, 2 NMI, 3 HardFault, 15 SysTick',
+    'ASCII: NUL 0x00, LF 0x0A, CR 0x0D, ESC 0x1B, DEL 0x7F',
+    'SPI mode 0: CPOL 0 CPHA 0; mode 3: CPOL 1 CPHA 1',
+    'P = V^2 / R: 3.3 V across 1 k = 10.9 mW',
+    'LED from 5 V, Vf 2.0 V, 20 mA: R = 150 ohm',
+    'Thailand mains: 230 V 50 Hz',
+    'Light: 30 cm per ns in vacuum, about 15 cm per ns in FR-4 stripline',
+    '2^16 = 65536, 2^32 = 4294967296, 2^31 - 1 = 2147483647'
+  ];
+
+  function saveGeoCache() {
+    if (!persist) return;
+    try { window.localStorage.setItem(GEO_CACHE_KEY, geo.cacheText()); } catch (e) { /* storage blocked */ }
+  }
+  function loadGeoCache() {
+    let text = null;
+    try { text = window.localStorage.getItem(GEO_CACHE_KEY); } catch (e) { text = null; }
+    if (typeof text === 'string') geo.loadCacheText(text);
+  }
+  function fetchJson(url) {
+    if (OFFLINE) return Promise.reject(new Error('offline'));
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 10000);
+    return fetch(url, { signal: ac.signal, cache: 'no-store' })
+      .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .finally(() => clearTimeout(timer));
+  }
+
+  // ---- formatting
+  const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  function ict(ms) { return new Date(ms + SITE.tzH * 3600000); }      // read with getUTC*
+  function p2(n) { return String(n).padStart(2, '0'); }
+  function hhmm(ms) { if (!isFinite(ms)) return '--:--'; const d = ict(ms); return p2(d.getUTCHours()) + ':' + p2(d.getUTCMinutes()); }
+  function hhmmss(ms) { const d = ict(ms); return hhmm(ms) + ':' + p2(d.getUTCSeconds()); }
+  function dayMon(ms) { const d = ict(ms); return d.getUTCDate() + ' ' + MON[d.getUTCMonth()]; }
+  function fnum(v, digits, width) {
+    const s = (typeof v === 'number' && isFinite(v)) ? v.toFixed(digits) : 'n/a';
+    return width ? s.padStart(width) : s;
+  }
+  function sx(v, digits) { return (typeof v === 'number' && isFinite(v)) ? (v >= 0 ? '+' : '') + v.toFixed(digits) : 'n/a'; }
+  function fmtAgo(s) {
+    if (!(s >= 0)) return '';
+    if (s < 60) return Math.floor(s) + ' s';
+    if (s < 3600) return Math.floor(s / 60) + ' min';
+    if (s < 86400) return Math.floor(s / 3600) + ' h';
+    return Math.floor(s / 86400) + ' d';
+  }
+  function fmtDur(s) { const m = Math.floor(s / 60); return Math.floor(m / 60) + 'h' + p2(m % 60) + 'm'; }
+  function shortPlace(p) { const i = p.lastIndexOf(' of '); return i >= 0 ? p.slice(i + 4) : p; }
+  // Header text of a block: source age, or why there is none.
+  function ageTag(id, nowMs) {
+    const x = geo.st[id];
+    if (!x.data) return x.fails ? '(no data, offline)' : '(waiting)';
+    const ago = fmtAgo((nowMs - x.at) / 1000) + ' ago';
+    return x.fails ? '(cached ' + ago + ', offline)' : '(' + ago + ')';
+  }
+
+  // The panel as lines: [text, class] with class '' | 'h' (header) | 'w' (warning).
+  function infoLines(nowMs) {
+    const L = [];
+    L.push([SITE.name + ' TH  13.599N 100.600E  elev 4 m  zone Asia/Bangkok', 'h']);
+
+    const wx = geo.st.wx.data;
+    L.push(['[ WEATHER ] open-meteo' + (wx ? ' obs ' + hhmm(wx.t) : '') + '  ' + ageTag('wx', nowMs), 'h']);
+    if (wx) {
+      L.push(['  ' + fnum(wx.temp, 1) + ' C  feels ' + fnum(wx.feels, 1) + ' C  RH ' + fnum(wx.rh, 0) + ' %  ' + wmoText(wx.code), '']);
+      L.push(['  wind ' + fnum(wx.wind, 1) + ' km/h from ' + (isFinite(num(wx.dir)) ? compass(wx.dir) + ' ' + fnum(wx.dir, 0) : 'n/a') +
+        '  ' + fnum(wx.p, 1) + ' hPa  cloud ' + fnum(wx.cloud, 0) + ' %  UV ' + fnum(wx.uv, 1) + '  rain ' + fnum(wx.rain, 1) + ' mm', '']);
+    } else { L.push(['  --', '']); L.push(['', '']); }
+
+    const air = geo.st.air.data;
+    L.push(['[ AIR ] CAMS model' + (air ? ' ' + hhmm(air.t) : '') + '  ' + ageTag('air', nowMs), 'h']);
+    L.push([air ? '  PM2.5 ' + fnum(air.pm25, 1) + ' ug/m3  PM10 ' + fnum(air.pm10, 1) + ' ug/m3  US AQI ' + fnum(air.aqi, 0) + ' ' + aqiWord(air.aqi) : '  --',
+      air && air.aqi > 100 ? 'w' : '']);
+
+    const st = sunTimes(localMidnight(nowMs, SITE.tzH), SITE.lat, SITE.lon);
+    const sp = sunPosition(nowMs, SITE.lat, SITE.lon);
+    const mo = moonInfo(nowMs);
+    L.push(['[ SUN / MOON ] computed here', 'h']);
+    L.push(['  rise ' + hhmm(st.rise) + '  noon ' + hhmm(st.noon) + '  set ' + hhmm(st.set) + '  day ' + fmtDur((st.set - st.rise) / 1000) +
+      '   sun el ' + sx(sp.el, 1) + '  az ' + fnum(sp.az, 1), '']);
+    L.push(['  moon ' + mo.name + ' ' + fnum(mo.illum * 100, 0) + ' %  age ' + fnum(mo.age, 1) + ' d  full ' + dayMon(mo.nextFull) + ' ' +
+      hhmm(mo.nextFull) + '  new ' + dayMon(mo.nextNew), '']);
+
+    const td = geo.st.tide.data;
+    L.push(['[ TIDE ] Gulf off Bang Pu, model vs MSL  ' + ageTag('tide', nowMs), 'h']);
+    if (td) {
+      const nowT = tideNow(td.times, td.vals, nowMs);
+      const ex = tideExtremes(td.times, td.vals, 0.1);
+      let prev = null, next = null;
+      for (const e of ex) { if (e.t <= nowMs) prev = e; else if (!next) next = e; }
+      const show = (e, word) => e ? word + ' ' + e.type + ' ' + hhmm(e.t) + ' ' + sx(e.v, 2) : '';
+      L.push([nowT ? '  now ' + sx(nowT.v, 2) + ' m ' + nowT.trend + '   ' + show(prev, 'last') + '   ' + show(next, 'next') : '  outside the forecast range', '']);
+    } else L.push(['  --', '']);
+
+    L.push(['[ SKY ]', 'h']);
+    const iss = geo.st.iss.data;
+    if (iss) {
+      const lk = satLook(SITE.lat, SITE.lon, iss.lat, iss.lon, iss.alt);
+      const visible = lk.el > 10 && iss.sunlit && sp.el < -6;
+      L.push(['  ISS ' + fnum(Math.abs(iss.lat), 1) + (iss.lat >= 0 ? 'N ' : 'S ') + fnum(Math.abs(iss.lon), 1) + (iss.lon >= 0 ? 'E' : 'W') +
+        '  ' + fnum(iss.alt, 0) + ' km  range ' + fnum(lk.range, 0) + ' km  el ' + sx(lk.el, 1) + '  ' +
+        (visible ? 'VISIBLE NOW' : (iss.sunlit ? 'sunlit' : 'in shadow')) + '  ' + ageTag('iss', nowMs), visible ? 'w' : '']);
+    } else L.push(['  ISS ' + ageTag('iss', nowMs), '']);
+    const kp = geo.st.kp.data;
+    if (kp) {
+      const last = kp.list[kp.list.length - 1];
+      let mx = 0;
+      for (const r of kp.list) if (r.t > last.t - DAY_MS + 1) mx = Math.max(mx, r.kp);
+      L.push(['  Kp ' + fnum(last.kp, 2) + ' ' + kpLevel(last.kp) + '   24h max ' + fnum(mx, 2) + ' ' + kpLevel(mx) + '   NOAA ' + hhmm(last.t) + '  ' + ageTag('kp', nowMs),
+        last.kp >= 4.5 ? 'w' : '']);
+    } else L.push(['  Kp ' + ageTag('kp', nowMs), '']);
+    const eq = geo.st.eq.data;
+    if (eq) {
+      const day = eq.list.filter((q) => q.t > nowMs - DAY_MS);
+      let big = null, near = null, nearKm = Infinity;
+      for (const q of day) if (!big || q.mag > big.mag) big = q;
+      for (const q of eq.list) { const km = haversineKm(SITE.lat, SITE.lon, q.lat, q.lon); if (km < nearKm) { nearKm = km; near = q; } }
+      L.push(['  quakes M4.5+ 24h: ' + day.length + (big ? '   max M' + fnum(big.mag, 1) + ' ' + shortPlace(big.place) : '') + '  ' + ageTag('eq', nowMs), '']);
+      L.push([near ? '  nearest 7 d: M' + fnum(near.mag, 1) + '  ' + fnum(nearKm, 0) + ' km ' + compass(bearingDeg(SITE.lat, SITE.lon, near.lat, near.lon)) +
+        '  ' + shortPlace(near.place) + '  ' + fmtAgo((nowMs - near.t) / 1000) + ' ago' : '  nearest 7 d: none', near && nearKm < 1000 ? 'w' : '']);
+    } else { L.push(['  quakes ' + ageTag('eq', nowMs), '']); L.push(['', '']); }
+
+    // ---- geek part: time, system, input, session, registers, nugget
+    const tn = nowMs + timeSync.offset;
+    const ep = Math.floor(tn / 1000);
+    const z = zoneDate(tn, SITE.tzH), u = zoneDate(tn, 0);
+    const iw = isoWeek(z.y, z.m, z.d);
+    const doy = dayOfYear(z.y, z.m, z.d), diy = daysInYear(z.y);
+    const yearPct = 100 * (tn - (Date.UTC(z.y, 0, 1) - SITE.tzH * 3600000)) / (diy * DAY_MS);
+    const left = Math.max(0, Math.floor((Y2038_MS - tn) / 1000));
+    const gps = gpsWeekTow(tn);
+    L.push(['[ TIME ] ' + (timeSync.at ? 'synced timeapi.io' : 'PC clock, not synced yet'), 'h']);
+    L.push(['  utc ' + ymd(u) + 'T' + p2(u.hh) + ':' + p2(u.mm) + ':' + p2(u.ss) + 'Z   epoch ' + ep + '  ' + hex32(ep), '']);
+    L.push(['  day ' + String(doy).padStart(3) + '/' + diy + '  ISO ' + iw.year + '-W' + p2(iw.week) + '  year ' + fnum(yearPct, 1, 4) + ' %' +
+      '  y2038 in ' + Math.floor(left / 86400) + 'd ' + p2(Math.floor(left / 3600) % 24) + ':' + p2(Math.floor(left / 60) % 60) + ':' + p2(left % 60), '']);
+    L.push(['  gps week ' + gps.week + '  tow ' + String(gps.tow).padStart(6) + ' s  (gps = utc + ' + GPS_LEAP_S + ' s)', '']);
+
+    const scr = window.screen || {};
+    const mem = performance.memory;
+    const con = navigator.connection;
+    const bat = sys.battery;
+    L.push(['[ SYS ]', 'h']);
+    L.push(['  os ' + sys.os + '   browser ' + sys.browser + '   lang ' + (navigator.language || 'n/a'), '']);
+    L.push(['  cpu ' + (navigator.hardwareConcurrency || 'n/a') + ' threads   ram ' + (navigator.deviceMemory ? (navigator.deviceMemory >= 8 ? '>= 8' : navigator.deviceMemory) + ' GB' : 'n/a') +
+      '   scr ' + (scr.width || '?') + 'x' + (scr.height || '?') + ' @' + fnum(window.devicePixelRatio || 1, 2) + 'x ' + (scr.colorDepth || '?') + ' bit', '']);
+    L.push(['  frame ' + fnum(1 / sys.fpsDt, 1, 5) + ' fps ' + fnum(sys.fpsDt * 1000, 1, 5) + ' ms   heap ' +
+      (mem ? fnum(mem.usedJSHeapSize / 1048576, 1) + ' / ' + fnum(mem.totalJSHeapSize / 1048576, 1) + ' MB' : 'n/a') + '   view ' + W + 'x' + H, '']);
+    L.push(['  net ' + (navigator.onLine ? 'online' : 'OFFLINE') + (con ? '  ' + (con.effectiveType || '?') + '  rtt ' + fnum(con.rtt, 0) + ' ms  down ' + fnum(con.downlink, 1) + ' Mbit/s' : '') +
+      '   batt ' + (bat ? (bat.charging ? 'AC ' : 'BAT ') + fnum(bat.level * 100, 0) + ' %' : 'n/a'), navigator.onLine ? '' : 'w']);
+
+    const dly = input.daily;
+    const mx = Math.round(mouse.x), my = Math.round(mouse.y);
+    L.push(['[ INPUT ]', 'h']);
+    L.push(['  mouse x ' + String(mx).padStart(4, '0') + ' y ' + String(my).padStart(4, '0') + '  0x' + (mx >>> 0).toString(16).toUpperCase().padStart(4, '0') +
+      ' 0x' + (my >>> 0).toString(16).toUpperCase().padStart(4, '0') + '   speed ' + fnum(input.speed, 0, 5) + ' px/s  peak ' + fnum(input.peak, 0), '']);
+    L.push(['  odo ' + fnum(dly.px * 0.0254 / 96, 2) + ' m today   clicks ' + dly.clicks + '   wheel +' + dly.up + ' / -' + dly.down + '   (CSS px, nominal)', '']);
+
+    const openS = (nowMs - session.openAt) / 1000;
+    const focus = openS >= 60 ? String(Math.round(100 * Math.min(1, session.activeS / openS))) : '--';   // no ratio in the first minute
+    const hms = (s) => { s = Math.floor(s); return p2(Math.floor(s / 3600)) + ':' + p2(Math.floor(s / 60) % 60) + ':' + p2(s % 60); };
+    L.push(['[ SESSION ]', 'h']);
+    L.push(['  open ' + hms(openS) + '   active ' + hms(session.activeS) + '   focus ' + focus + ' %   idle ' + hms(session.idleS), '']);
+    L.push(['  mode ' + current.name.toUpperCase() + '  ' + current.hud(), '']);
+
+    if (ep !== lfsrSec) { lfsr = lfsr16Step(lfsr); lfsrSec = ep; }
+    L.push(['[ REG ] live, for fun', 'h']);
+    L.push(['  RTC_TR ' + hex32(rtcTr(z.hh, z.mm, z.ss)) + ' (BCD)   LFSR16 0x' + lfsr.toString(16).toUpperCase().padStart(4, '0') +
+      '   CRC32(epoch) ' + hex32(crc32(String(ep))), '']);
+    L.push(['  sec ' + p2(z.ss) + ' = 0x' + z.ss.toString(16).toUpperCase().padStart(2, '0') + ' = ' + bin8(z.ss) + ' = ' + asciiName(z.ss) +
+      '   min ' + p2(z.mm) + ' = ' + bin8(z.mm), '']);
+    L.push(['[ NUGGET ] new one every minute', 'h']);
+    L.push(['  ' + NUGGETS[Math.floor(ep / 60) % NUGGETS.length], '']);
+    return L.map((l) => [l[0].length > INFO_LINE_W ? l[0].slice(0, INFO_LINE_W - 1) + '~' : l[0], l[1]]);
+  }
+
+  function escHtml(s) { return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
+  function renderInfo(nowMs) {
+    const html = infoLines(nowMs).map((l) => l[1] ? '<span class="' + l[1] + '">' + escHtml(l[0]) + '</span>' : escHtml(l[0])).join('\n');
+    if (html !== lastInfoHtml) { infoTxtEl.innerHTML = html; lastInfoHtml = html; }
+  }
+  // Big clock: ICT from the synced time, plus how far the PC clock is off.
+  function clockText(nowMs) {
+    const tn = nowMs + timeSync.offset;
+    const z = zoneDate(tn, SITE.tzH);
+    let sync;
+    const pcErr = -timeSync.offset / 1000;
+    if (timeSync.at) {
+      sync = 'PC clock ' + (pcErr >= 0 ? '+' : '') + pcErr.toFixed(2) + ' s ' + (pcErr >= 0 ? 'ahead' : 'behind') +
+        '  rtt ' + fnum(timeSync.rtt, 0) + ' ms  ' + fmtAgo((nowMs - timeSync.at) / 1000) + ' ago' + (timeSync.fails ? ', offline' : '');
+    } else sync = timeSync.fails ? 'PC clock, sync offline' : 'PC clock, syncing...';
+    return [p2(z.hh) + ':' + p2(z.mm) + ':' + p2(z.ss),
+      'ICT UTC+7  ' + DOW[z.dow] + ' ' + z.d + ' ' + MON[z.m - 1] + ' ' + z.y + '  BE ' + (z.y + 543) + '\n' + sync,
+      timeSync.at > 0 && Math.abs(pcErr) > 2];
+  }
+  function renderClock(nowMs) {
+    const c = clockText(nowMs);
+    const key = c[0] + '|' + c[1] + '|' + c[2];
+    if (key === lastClockText) return;
+    clockBigEl.textContent = c[0];
+    clockSideEl.textContent = c[1];
+    clockSideEl.className = c[2] ? 'side w' : 'side';      // amber when the PC clock is off by more than 2 s
+    lastClockText = key;
+  }
+  // Width = 33.5 % of the screen (as before); height follows the text, capped above the footer line.
+  const INFO_TOP = 12, INFO_FOOTER_GAP = 44;
+  const INFO_CLOCK_EM = 3.15 + 0.35;      // big clock line plus its margin, in em of the panel font
+  function layoutInfo() {
+    if (!infoCharRatio) {
+      const c = document.createElement('canvas').getContext('2d');
+      c.font = '100px Consolas, "Cascadia Mono", "Courier New", monospace';
+      infoCharRatio = c.measureText('0123456789').width / 1000 || 0.55;
+    }
+    const bw = Math.round(W * 0.335), maxH = Math.max(0, H - INFO_TOP - INFO_FOOTER_GAP);
+    infoEl.style.width = bw + 'px';
+    infoEl.style.height = '';
+    infoEl.style.maxHeight = maxH + 'px';
+    let fs = Math.min(12, (bw - 18) / (INFO_LINE_W * infoCharRatio), (maxH - 16) / (INFO_LINES * 1.25 + INFO_CLOCK_EM + 0.5));
+    fs = Math.floor(fs * 4) / 4;
+    infoTooSmall = fs < 7;
+    infoEl.style.fontSize = fs + 'px';
+    updateInfoVisibility();
+  }
+  function updateInfoVisibility() { infoEl.style.display = settings.info && !infoTooSmall ? 'block' : 'none'; }
+
+  // Trace Runner strip: top-right, 26 % of the width (300..520 px), never over the info panel.
+  let gameRect = { x: 0, y: 12, w: 0, h: RUN.H };
+  let gameShown = false;
+  function layoutGame() {
+    const gw = clamp(Math.round(W * 0.26), 300, 520);
+    const x = W - 12 - gw;
+    const infoRight = infoEl.style.display === 'block' ? 12 + Math.round(W * 0.335) : 0;
+    gameShown = settings.game && W >= 700 && H >= 300 && x >= infoRight + 12;
+    gameEl.style.display = gameShown ? 'block' : 'none';
+    gameRect = { x: x, y: 12, w: gw, h: RUN.H };
+    gameEl.style.left = x + 'px';
+    gameEl.style.width = gw + 'px';
+    gameEl.style.height = RUN.H + 'px';
+    const pw = Math.max(1, Math.round(gw * DPR)), ph = Math.max(1, Math.round(RUN.H * DPR));
+    if (gameEl.width !== pw || gameEl.height !== ph) { gameEl.width = pw; gameEl.height = ph; }
+    gctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    runner.setWidth(gw);
+  }
+  function inGame(x, y) {
+    return gameShown && x >= gameRect.x && x < gameRect.x + gameRect.w && y >= gameRect.y && y < gameRect.y + gameRect.h;
+  }
+  // A left click on the strip jumps (even while the screen is dark, the strip stays lit); elsewhere the mode gets it.
+  function routeClick(x, y, button, wasDark) {
+    if (button === 0 && inGame(x, y)) { runner.press(); return 'game'; }
+    if (button !== 0 || wasDark) return 'none';
+    current.click();
+    return 'mode';
+  }
+
+  function toggleFullscreen() {
+    if (document.fullscreenElement) { if (document.exitFullscreen) document.exitFullscreen().catch(() => {}); }
+    else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  }
+
+  // ---------------------------------------------------------------- input
+  let lastInputT = nowS();
+  let hudUntil = 0;
+  let helpOpen = false;
+  let bright = 1;
+  let wheelAcc = 0;
+  let pointerJump = false;
+
+  function poke() { lastInputT = nowS(); }
+  function showHud() { hudUntil = nowS() + HUD_S; }
+
+  function installInput() {
+    window.addEventListener('pointermove', (e) => {
+      mouse.x = e.clientX; mouse.y = e.clientY; mouse.inside = true; mouse.seen = true;
+      noteMove(e.clientX, e.clientY, e.timeStamp);
+      poke(); showHud();
+    });
+    document.documentElement.addEventListener('pointerleave', () => {
+      mouse.inside = false;
+      if (current.leave) current.leave();
+    });
+    window.addEventListener('pointerdown', (e) => {
+      mouse.x = e.clientX; mouse.y = e.clientY; mouse.inside = true; mouse.seen = true;
+      const wasDark = bright < 0.5;
+      noteCount('clicks');
+      poke(); showHud();
+      // the first click after idle only wakes the screen, except on the game strip
+      if (routeClick(e.clientX, e.clientY, e.button, wasDark) === 'game') pointerJump = true;
+    });
+    window.addEventListener('pointerup', () => { if (pointerJump) { pointerJump = false; runner.release(); } });
+    window.addEventListener('dblclick', (e) => { if (!inGame(e.clientX, e.clientY)) toggleFullscreen(); });
+    window.addEventListener('contextmenu', (e) => e.preventDefault());
+    window.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      poke(); showHud();
+      const unit = e.deltaMode === 1 ? 33 : (e.deltaMode === 2 ? 400 : 1);
+      const d = e.deltaY * unit;
+      if (Math.sign(d) !== Math.sign(wheelAcc)) wheelAcc = 0;
+      wheelAcc += d;
+      if (Math.abs(wheelAcc) >= 100) {
+        current.wheel(wheelAcc < 0 ? 1 : -1);   // wheel up = larger value
+        noteCount(wheelAcc < 0 ? 'up' : 'down');
+        wheelAcc = 0;
+      }
+    }, { passive: false });
+    window.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      poke(); showHud();
+      const k = e.key;
+      if (k === ' ' || k === 'ArrowUp') {
+        e.preventDefault();
+        if (!e.repeat && gameShown) runner.press();
+        return;
+      }
+      if (k === '1' || k === '2' || k === '3') setMode(MODE_ORDER[Number(k) - 1], true);
+      else if (k === 'f' || k === 'F') toggleFullscreen();
+      else if (k === 'w' || k === 'W') { settings.wake = !settings.wake; saveSettings(); applyWake(); }
+      else if (k === 'b' || k === 'B') { settings.breathe = !settings.breathe; saveSettings(); }
+      else if (k === 'c' || k === 'C') { current.reset(); current.resized(); }
+      else if (k === 'i' || k === 'I') { settings.info = !settings.info; saveSettings(); updateInfoVisibility(); layoutGame(); lastInfoT = -Infinity; }
+      else if (k === 'g' || k === 'G') { settings.game = !settings.game; saveSettings(); runner.release(); layoutGame(); }
+      else if (k === 'h' || k === 'H' || k === '?') { helpOpen = !helpOpen; helpEl.style.display = helpOpen ? 'block' : 'none'; }
+      else if (k === 'Escape' && helpOpen) { helpOpen = false; helpEl.style.display = 'none'; }
+    });
+    window.addEventListener('keyup', (e) => { if (e.key === ' ' || e.key === 'ArrowUp') runner.release(); });
+    window.addEventListener('resize', resize);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && settings.wake) applyWake();
+      if (document.visibilityState === 'hidden') saveDaily(true);
+    });
+    window.addEventListener('pagehide', () => saveDaily(true));
+  }
+
+  // ---------------------------------------------------------------- demo driver (screenshots, no real mouse)
+  let demoNextClick = 0;
+  function driveDemo(t) {
+    mouse.inside = true; mouse.seen = true;
+    mouse.x = W / 2 + W * 0.32 * Math.sin(t * 0.9) + W * 0.08 * Math.sin(t * 2.3);
+    mouse.y = H / 2 + H * 0.30 * Math.sin(t * 1.27 + 0.6);
+    if (current === pcb && t >= demoNextClick) { if (demoNextClick > 0) pcb.click(); demoNextClick = t + 1.7; }
+  }
+
+  // ---------------------------------------------------------------- main loop
+  let lastT = 0;
+  let lastInfoT = -Infinity;
+  function frame(ms) {
+    const t = ms / 1000;
+    const rawDt = lastT ? t - lastT : 0;
+    const dt = clamp(rawDt, 0, 0.05);
+    lastT = t;
+    if (DEMO) driveDemo(t);
+    const idleS = (DEMO || helpOpen) ? 0 : nowS() - lastInputT;
+    if (idleS < IDLE_S) session.activeS += clamp(rawDt, 0, 1);
+    session.idleS = idleS;
+    if (rawDt > 0 && rawDt < 1) sys.fpsDt = sys.fpsDt * 0.95 + rawDt * 0.05;
+    if (performance.now() - input.lastTs > 100) input.speed *= Math.exp(-clamp(rawDt, 0, 1) * 6);   // mouse at rest
+    const wall = Date.now();
+    // The panel stays on screen while idle, so it keeps its data fresh whenever the tab is visible.
+    const looking = settings.info && !document.hidden;
+    geo.tick(wall, looking, fetchJson, bright < 0.5);
+    tickTimeSync(wall, looking, fetchJson);
+    if (settings.info) {
+      renderClock(wall);
+      if (t - lastInfoT >= 0.25 || t < lastInfoT) { renderInfo(wall); lastInfoT = t; }
+    }
+    saveDaily(false);
+    bright = stepFader(bright, idleS, dt);
+    faderEl.style.opacity = (1 - bright).toFixed(3);
+    if (bright > 0) { current.step(dt); current.draw(); }
+    if (gameShown) { runner.step(dt); drawRunner(gctx, runner.st, gameRect.w, t); }   // runs on while idle
+    const glow = settings.breathe ? (1 - bright) * BREATH_PEAK * breathValue(Math.max(0, idleS - IDLE_S)) : 0;
+    breathEl.style.opacity = glow.toFixed(4);
+    const hudOn = DEMO || (t < hudUntil && bright > 0.5);
+    hudEl.style.opacity = hudOn ? '1' : '0';
+    if (hudOn) {
+      const idx = MODE_ORDER.indexOf(current.name) + 1;
+      const text = '[' + idx + '] ' + current.name.toUpperCase() + '   ' + current.hud() +
+        '   |  B breathe:' + (settings.breathe ? 'on' : 'off') + '  W wake:' + wakeState + '  F full  H help';
+      if (hudEl.textContent !== text) hudEl.textContent = text;
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // Responses captured 2026-12-16 from the six sources (trimmed), used only by ?selftest.
+  const FIXTURES = {"wx":{"latitude":13.602812,"longitude":100.55912,"generationtime_ms":0.24974346160888672,"utc_offset_seconds":25200,"timezone":"Asia/Bangkok","timezone_abbreviation":"GMT+7","elevation":4.0,"current_units":{"time":"unixtime","interval":"seconds","temperature_2m":"\u00b0C","relative_humidity_2m":"%","apparent_temperature":"\u00b0C","precipitation":"mm","weather_code":"wmo code","cloud_cover":"%","pressure_msl":"hPa","wind_speed_10m":"km/h","wind_direction_10m":"\u00b0","uv_index":""},"current":{"time":1797390000,"interval":900,"temperature_2m":30.8,"relative_humidity_2m":67,"apparent_temperature":36.1,"precipitation":0.0,"weather_code":0,"cloud_cover":8,"pressure_msl":1013.1,"wind_speed_10m":6.9,"wind_direction_10m":17,"uv_index":3.35},"daily_units":{"time":"unixtime","sunrise":"unixtime","sunset":"unixtime"},"daily":{"time":[1797354000,1797440400,1797526800],"sunrise":[1797377595,1797464028,1797550461],"sunset":[1797418388,1797504815,1797591244]}},"air":{"latitude":13.599998,"longitude":100.600006,"generationtime_ms":0.3695487976074219,"utc_offset_seconds":0,"timezone":"GMT","timezone_abbreviation":"GMT","elevation":4.0,"current_units":{"time":"unixtime","interval":"seconds","pm2_5":"\u03bcg/m\u00b3","pm10":"\u03bcg/m\u00b3","us_aqi":"USAQI"},"current":{"time":1797390000,"interval":3600,"pm2_5":18.9,"pm10":21.5,"us_aqi":84}},"tide":{"utc_offset_seconds":25200,"latitude":13.458336,"longitude":100.625015,"hourly":{"time":[1797267600,1797271200,1797274800,1797278400,1797282000,1797285600,1797289200,1797292800,1797296400,1797300000,1797303600,1797307200,1797310800,1797314400,1797318000,1797321600,1797325200,1797328800,1797332400,1797336000,1797339600,1797343200,1797346800,1797350400,1797354000,1797357600,1797361200,1797364800,1797368400,1797372000,1797375600,1797379200,1797382800,1797386400,1797390000,1797393600,1797397200,1797400800,1797404400,1797408000,1797411600,1797415200,1797418800,1797422400,1797426000,1797429600,1797433200,1797436800,1797440400,1797444000,1797447600,1797451200,1797454800,1797458400,1797462000,1797465600,1797469200,1797472800,1797476400,1797480000,1797483600,1797487200,1797490800,1797494400,1797498000,1797501600,1797505200,1797508800,1797512400,1797516000,1797519600,1797523200],"sea_level_height_msl":[-0.29,-0.38,-0.28,0.0,0.4,0.87,1.34,1.75,2.01,2.11,2.06,1.91,1.73,1.55,1.42,1.37,1.36,1.37,1.36,1.31,1.17,0.95,0.65,0.36,0.13,0.0,0.01,0.18,0.49,0.87,1.29,1.68,1.96,2.09,2.07,1.94,1.76,1.57,1.4,1.29,1.23,1.21,1.2,1.17,1.1,0.97,0.77,0.52,0.29,0.13,0.08,0.16,0.37,0.67,1.01,1.35,1.63,1.81,1.86,1.78,1.61,1.41,1.21,1.05,0.94,0.88,0.88,0.9,0.92,0.9,0.82,0.67]}},"eq":{"type":"FeatureCollection","metadata":{"generated":1797390121000},"features":[{"type":"Feature","properties":{"mag":4.5,"place":"42 km SW of Sigli, Indonesia","time":1796871407734},"geometry":{"type":"Point","coordinates":[95.6929,5.105,10]}},{"type":"Feature","properties":{"mag":4.6,"place":"79 km SE of Phek, India","time":1796837520651},"geometry":{"type":"Point","coordinates":[95.0957,25.2015,106.585]}},{"type":"Feature","properties":{"mag":5.7,"place":"Bonin Islands, Japan region","time":1797382848563},"geometry":{"type":"Point","coordinates":[138.92,27.4159,567.115]}},{"type":"Feature","properties":{"mag":4.5,"place":"south of the Fiji Islands","time":1797386619769},"geometry":{"type":"Point","coordinates":[179.7991,-24.3212,532.149]}},{"type":"Feature","properties":{"mag":4.6,"place":"181 km SW of Nikolski, Alaska","time":1797367855151},"geometry":{"type":"Point","coordinates":[-170.8146,51.8352,10]}},{"type":"Feature","properties":{"mag":4.6,"place":"140 km NW of Tobelo, Indonesia","time":1797362588421},"geometry":{"type":"Point","coordinates":[127.1355,2.6408,78.919]}}]},"iss":{"name":"iss","id":25544,"latitude":4.6558509385736,"longitude":165.52319490759,"altitude":413.61579483183,"velocity":27599.57441258,"visibility":"daylight","footprint":4474.8398193097,"timestamp":1797390155,"daynum":2461390.626794,"solar_lat":-23.308591533554,"solar_lon":133.20660435398,"units":"kilometers"},"kp":[{"time_tag":"2026-12-14T21:00:00","Kp":2.67,"a_running":12,"station_count":8},{"time_tag":"2026-12-15T00:00:00","Kp":2.0,"a_running":7,"station_count":8},{"time_tag":"2026-12-15T03:00:00","Kp":3.33,"a_running":18,"station_count":8},{"time_tag":"2026-12-15T06:00:00","Kp":3.33,"a_running":18,"station_count":8},{"time_tag":"2026-12-15T09:00:00","Kp":3.67,"a_running":22,"station_count":8},{"time_tag":"2026-12-15T12:00:00","Kp":2.33,"a_running":9,"station_count":8},{"time_tag":"2026-12-15T15:00:00","Kp":2.33,"a_running":9,"station_count":8},{"time_tag":"2026-12-15T18:00:00","Kp":2.0,"a_running":7,"station_count":8},{"time_tag":"2026-12-15T21:00:00","Kp":3.0,"a_running":15,"station_count":8},{"time_tag":"2026-12-16T00:00:00","Kp":1.67,"a_running":6,"station_count":8}]};
+
+  // ---------------------------------------------------------------- self test
+  async function runSelftest() {
+    const fails = [];
+    let checks = 0;
+    const ok = (cond, msg) => { checks++; if (!cond) fails.push(msg); };
+    const near = (a, b, tol) => Math.abs(a - b) <= (tol || 1e-6);
+    const valid = (s) => MODE_ORDER.indexOf(s.mode) >= 0 && typeof s.breathe === 'boolean' &&
+      typeof s.wake === 'boolean' && typeof s.attract === 'boolean' && typeof s.game === 'boolean' &&
+      Number.isInteger(s.tdiv) && s.tdiv >= 0 && s.tdiv < TDIV_MS.length &&
+      Number.isInteger(s.width) && s.width >= 0 && s.width < PCB_WIDTH_MM.length &&
+      Number.isInteger(s.charge) && s.charge >= 0 && s.charge < CHARGE_NC.length;
+
+    // 1. saved settings: anything garbled falls back field by field
+    const bad = [null, '', 'null', '42', '"scope"', '[1,2]', 'not json', '{"v":0}',
+      '{"mode":"xyz","tdiv":99,"breathe":"yes","width":-1,"charge":2.5,"wake":1,"attract":null}',
+      '{"__proto__":{"mode":"pcb"}}', '{"tdiv":"3","width":1e9,"charge":NaN}'];
+    for (const t of bad) ok(valid(parseSettings(t)), 'settings not valid for ' + t);
+    const mixed = parseSettings('{"mode":"xyz","tdiv":2,"breathe":false,"width":7}');
+    ok(mixed.mode === DEFAULTS.mode && mixed.tdiv === 2 && mixed.breathe === false && mixed.width === DEFAULTS.width,
+      'settings: good fields kept, bad fields reset');
+    const good = parseSettings(JSON.stringify({ v: 1, mode: 'field', breathe: false, wake: true, tdiv: 0, width: 2, charge: 4, attract: false }));
+    ok(good.mode === 'field' && good.wake === true && good.tdiv === 0 && good.width === 2 && good.charge === 4 && good.attract === false,
+      'settings: a valid object survives a round trip');
+
+    // 2. idle fader on a simulated clock
+    const dt = 1 / 60;
+    let b = 1, idle = 0;
+    while (idle < IDLE_S - 0.1) { b = stepFader(b, idle, dt); idle += dt; }
+    ok(b === 1, 'fader: still full brightness just before ' + IDLE_S + ' s idle');
+    idle = IDLE_S;
+    for (let i = 0; i < Math.round((FADE_OUT_S - 0.2) / dt); i++) { b = stepFader(b, idle, dt); idle += dt; }
+    ok(b > 0 && b < 0.2, 'fader: almost black just before the fade ends (' + b.toFixed(3) + ')');
+    for (let i = 0; i < Math.round(0.3 / dt); i++) { b = stepFader(b, idle, dt); idle += dt; }
+    ok(b === 0, 'fader: pure black after ' + FADE_OUT_S + ' s fade');
+    for (let i = 0; i < Math.round(FADE_IN_S / dt) + 1; i++) b = stepFader(b, 0, dt);
+    ok(b === 1, 'fader: back to full brightness within ' + FADE_IN_S + ' s of input');
+
+    // 3. breathing: 4 s up, 6 s down
+    ok(near(breathValue(0), 0) && near(breathValue(BREATH_IN_S), 1) && near(breathValue(BREATH_IN_S + BREATH_OUT_S), 0),
+      'breath: 0 at start, 1 at the top, 0 after one period');
+    let rising = true, falling = true;
+    for (let t = 0.05; t <= BREATH_IN_S; t += 0.05) if (breathValue(t) < breathValue(t - 0.05) - 1e-9) rising = false;
+    for (let t = BREATH_IN_S + 0.05; t <= BREATH_IN_S + BREATH_OUT_S; t += 0.05) if (breathValue(t) > breathValue(t - 0.05) + 1e-9) falling = false;
+    ok(rising && falling, 'breath: rises then falls with no wobble');
+
+    // 4. octilinear corner: first leg straight, second leg 45 degrees
+    let octOk = true;
+    for (let i = 0; i < 500; i++) {
+      const a = [Math.random() * 1000, Math.random() * 1000], m = [Math.random() * 1000, Math.random() * 1000];
+      if (i % 50 === 0) { m[0] = a[0]; }
+      const c = octiCorner(a[0], a[1], m[0], m[1]);
+      const l1 = c.x === a[0] || c.y === a[1];
+      const l2 = near(Math.abs(m[0] - c.x), Math.abs(m[1] - c.y), 1e-9) || (near(m[0], c.x, 1e-9) && near(m[1], c.y, 1e-9));
+      if (!l1 || !l2) octOk = false;
+    }
+    ok(octOk, 'octilinear: legs at 0/90 then 45 degrees');
+
+    // 5. every mode under a scripted mouse, at 1366x768 and at 3840x2160
+    for (const view of [{ w: 1366, h: 768 }, { w: 3840, h: 2160 }]) {
+      viewOverride = view;
+      resize();
+      const cw = fx.width, ch = fx.height;
+      for (const name of MODE_ORDER) {
+        ok(setMode(name, false), 'mode switch to ' + name);
+        current.reset(); current.resized();
+        mouse.inside = true; mouse.seen = true;
+        for (let f = 0; f < 300; f++) {
+          const t = f / 60;
+          mouse.x = W / 2 + W * 0.4 * Math.sin(t * 2.1);
+          mouse.y = H / 2 + H * 0.4 * Math.sin(t * 3.3);
+          if (f % 50 === 25) current.click();
+          if (f % 70 === 35) current.wheel(f % 140 === 35 ? 1 : -1);
+          current.step(dt);
+          current.draw();
+        }
+        const err = current.check();
+        ok(err === '', name + ' @' + view.w + 'x' + view.h + ': ' + err);
+        ok(fx.width === cw && fx.height === ch && bg.width === cw && bg.height === ch,
+          name + ': drawing changed the canvas size');
+      }
+      ok(field.count <= 2500 && field.count >= 200, 'field: particle count within 200..2500 (' + field.count + ')');
+    }
+    viewOverride = { w: 1366, h: 768 };
+    resize();
+
+    // 6. caps under stress
+    setMode('pcb', false); pcb.reset();
+    mouse.inside = true; mouse.seen = true;
+    for (let i = 0; i < 6000; i++) {
+      mouse.x = (i * 97) % W; mouse.y = (i * 53) % H;
+      pcb.step(0.001);
+      if (i % 7 === 0) pcb.click();
+    }
+    ok(pcb.totalSegs > 4000 && pcb.segCount <= 4000, 'pcb: segment cap holds (' + pcb.segCount + ' of ' + pcb.totalSegs + ')');
+    ok(pcb.check() === '', 'pcb stress: ' + pcb.check());
+    setMode('scope', false); scope.reset();
+    settings.tdiv = 0;
+    for (let i = 0; i < 600; i++) { mouse.y = (i * 37) % H; scope.step(0.05); }
+    scope.draw();
+    ok(scope.check() === '', 'scope stress at 1 ms/div: ' + scope.check());
+    settings.tdiv = TDIV_MS.length - 1;
+    scope.reset();
+    for (let i = 0; i < 600; i++) { mouse.y = (i * 37) % H; scope.step(1 / 60); }
+    ok(scope.check() === '' && scope.count > 0, 'scope at 500 ms/div keeps points');
+    scope.click();
+    const frozen = scope.count;
+    for (let i = 0; i < 60; i++) scope.step(1 / 60);
+    ok(!scope.running && scope.count === frozen, 'scope: STOP freezes the trace');
+
+    // 7. unknown mode is refused and changes nothing
+    const before = current;
+    ok(setMode('nope', false) === false && current === before, 'unknown mode refused');
+    ok(setMode('__proto__', false) === false && current === before, 'prototype key refused as a mode');
+    ok(parseSettings('{"info":"no"}').info === true && parseSettings('{"info":false}').info === false, 'settings: info flag validated');
+
+    // 8. geo calculations
+    ok(near(haversineKm(0, 0, 0, 90), 10007.54, 0.5), 'haversine: quarter of the equator');
+    const bSig = bearingDeg(13.599, 100.6, 5.105, 95.6929);
+    ok(Math.abs(bSig - 210.1) < 0.5 && compass(bSig) === 'SSW' && compass(359) === 'N' && compass(90) === 'E', 'bearing: Sigli 210 deg SSW of Samut Prakan');
+    const over = satLook(13.6, 100.6, 13.6, 100.6, 420), anti = satLook(13.6, 100.6, -13.6, -79.4, 420);
+    ok(near(over.el, 90, 1e-6) && near(over.range, 420, 1e-6) && near(anti.el, -90, 1e-6), 'satellite look: overhead +90, antipode -90');
+    const wxj = FIXTURES.wx;
+    const mid = wxj.daily.time[0] * 1000;
+    ok(localMidnight(mid + 10 * 3600000, 7) === mid, 'local midnight in ICT');
+    for (let i = 0; i < wxj.daily.time.length; i++) {
+      const sT = sunTimes(wxj.daily.time[i] * 1000, wxj.latitude, wxj.longitude);
+      const dr = (sT.rise - wxj.daily.sunrise[i] * 1000) / 1000, ds = (sT.set - wxj.daily.sunset[i] * 1000) / 1000;
+      ok(Math.abs(dr) < 120 && Math.abs(ds) < 120, 'sun times vs open-meteo day ' + i + ': rise ' + dr.toFixed(0) + ' s, set ' + ds.toFixed(0) + ' s');
+    }
+    const noonSun = sunPosition(sunTimes(mid, SITE.lat, SITE.lon).noon, SITE.lat, SITE.lon);
+    ok(noonSun.az > 179 && noonSun.az < 181 && noonSun.el > 52.5 && noonSun.el < 53.8, 'sun at noon in December: due south, about 53 deg up');
+    const fullJan = moonInfo(Date.UTC(2024, 0, 20)).nextFull, newJan = moonInfo(Date.UTC(2024, 0, 5)).nextNew;
+    ok(Math.abs(fullJan - Date.UTC(2024, 0, 25, 17, 54)) < 15 * 60000, 'moon: full 2024-01-25 17:54 UTC');
+    ok(Math.abs(newJan - Date.UTC(2024, 0, 11, 11, 57)) < 15 * 60000, 'moon: new 2024-01-11 11:57 UTC');
+    const atFull = moonInfo(fullJan + 60000);
+    ok(atFull.name === 'full' && atFull.illum > 0.99 && atFull.age > 14 && atFull.age < 16, 'moon: name, light and age at full');
+    ok(kpLevel(3) === 'quiet' && kpLevel(4.33) === 'active' && kpLevel(4.67) === 'G1 minor' && kpLevel(5.33) === 'G1 minor' &&
+      kpLevel(5.67) === 'G2 moderate' && kpLevel(7.67) === 'G4 severe' && kpLevel(8.67) === 'G4 severe' && kpLevel(9) === 'G5 extreme', 'Kp to G-scale');
+    ok(aqiWord(84) === 'moderate' && aqiWord(151) === 'unhealthy' && wmoText(0) === 'clear sky' && wmoText(42) === 'code 42', 'AQI and weather words');
+
+    // 9. parsers on responses captured 2026-12-16
+    const pw = parseWx(FIXTURES.wx), pa = parseAir(FIXTURES.air), pt = parseTide(FIXTURES.tide);
+    const pe = parseEq(FIXTURES.eq), pi = parseIss(FIXTURES.iss), pk = parseKp(FIXTURES.kp);
+    ok(pw && pw.temp === 30.8 && pw.code === 0 && pw.dir === 17 && pw.uv === 3.35, 'parse weather');
+    ok(pa && pa.pm25 === 18.9 && pa.aqi === 84, 'parse air');
+    ok(pi && pi.alt > 400 && pi.sunlit === true, 'parse ISS');
+    ok(pk && pk.list.length === 10 && pk.list[9].kp === 1.67 && pk.list[9].t === Date.UTC(2026, 11, 16), 'parse Kp (object rows)');
+    const pk2 = parseKp([['time_tag', 'Kp', 'a_running'], ['2026-12-16 00:00:00.000', '1.67', '6']]);
+    ok(pk2 && pk2.list.length === 1 && pk2.list[0].kp === 1.67 && pk2.list[0].t === Date.UTC(2026, 11, 16), 'parse Kp (array rows with header)');
+    ok(parseWx({}) === null && parseAir(null) === null && parseTide({ hourly: { time: [1], sea_level_height_msl: [1] } }) === null &&
+      parseKp('x') === null && parseIss({ latitude: 'a' }) === null && parseEq({}) === null, 'parsers refuse bad shapes');
+    ok(pt && pt.times.length === 72, 'parse tide');
+    const ex = tideExtremes(pt.times, pt.vals, 0.1);
+    const lowNight = ex.find((e) => e.type === 'low' && e.t > mid && e.t < mid + 3 * 3600000);
+    const highMorning = ex.find((e) => e.type === 'high' && e.t > mid + 8 * 3600000 && e.t < mid + 10 * 3600000);
+    ok(lowNight && lowNight.v < 0.05 && highMorning && highMorning.v > 2.05 && highMorning.v < 2.15,
+      'tide: low after midnight about 0.0 m, high about 09:00 at 2.1 m (16 Dec)');
+    ok(ex.every((e, i) => i === 0 || e.type !== ex[i - 1].type), 'tide: highs and lows alternate');
+    const tn = tideNow(pt.times, pt.vals, mid + 10 * 3600000 + 60000);
+    ok(tn && tn.v < 2.07 && tn.v > 1.94 && tn.trend === 'falling', 'tide: 10:01 falling between 2.07 and 1.94 m');
+    const gen = FIXTURES.eq.metadata.generated;
+    const day = pe.list.filter((q) => q.t > gen - DAY_MS);
+    let nearKm = Infinity;
+    for (const q of pe.list) nearKm = Math.min(nearKm, haversineKm(SITE.lat, SITE.lon, q.lat, q.lon));
+    ok(pe.list.length === 6 && day.length === 4 && Math.max.apply(null, day.map((q) => q.mag)) === 5.7 && Math.abs(nearKm - 1087) < 3,
+      'quakes: 4 in 24 h, max M5.7, nearest 1087 km');
+
+    // 10. fetch scheduler with a fake network
+    const fakeData = (url) => url.indexOf('air-quality') >= 0 ? FIXTURES.air : url.indexOf('marine') >= 0 ? FIXTURES.tide :
+      url.indexOf('open-meteo') >= 0 ? FIXTURES.wx : url.indexOf('usgs') >= 0 ? FIXTURES.eq :
+        url.indexOf('wheretheiss') >= 0 ? FIXTURES.iss : FIXTURES.kp;
+    const calls = [];
+    let failing = false;
+    const fake = (url) => { calls.push(url); return failing ? Promise.reject(new Error('down')) : Promise.resolve(JSON.parse(JSON.stringify(fakeData(url)))); };
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+    const g = makeGeo();
+    const T0 = 1797390000000;
+    ok(g.tick(T0, false, fake) === 0 && calls.length === 0, 'geo: no request while idle, hidden or panel off');
+    g.tick(T0, true, fake); await flush();
+    ok(calls.length === 6 && GEO_SOURCES.every((s) => g.st[s.id].data), 'geo: all six sources requested and parsed');
+    ok(g.tick(T0 + 5000, true, fake) === 0, 'geo: nothing due 5 s later');
+    const startedIss = g.tick(T0 + 11000, true, fake);
+    await flush();
+    ok(startedIss === 1 && calls.length === 7 && /wheretheiss/.test(calls[6]), 'geo: ISS again after 10 s');
+    ok(g.tick(T0 + 11000 + 30000, true, fake, true) === 0, 'geo: ISS waits 60 s while the screen is idle');
+    const slowIss = g.tick(T0 + 11000 + 61000, true, fake, true);
+    await flush();
+    ok(slowIss === 1 && calls.length === 8 && /wheretheiss/.test(calls[7]), 'geo: ISS polled again after 60 s idle');
+    failing = true;
+    const T1 = T0 + 16 * 60000;
+    g.tick(T1, true, fake); await flush();
+    ok(g.st.wx.fails === 1 && g.st.wx.data && g.st.wx.data.temp === 30.8 && g.st.wx.nextAt === T1 + 60000,
+      'geo: failed refresh keeps the old data and retries after 1 min');
+    const n0 = calls.length;
+    g.tick(T1 + 30000, true, fake); await flush();
+    ok(!calls.slice(n0).some((u) => /api\.open-meteo/.test(u) && !/air-quality|marine/.test(u)), 'geo: no retry before the backoff');
+    g.tick(T1 + 61000, true, fake); await flush();
+    ok(g.st.wx.fails === 2 && g.st.wx.nextAt === T1 + 61000 + 120000, 'geo: backoff doubles to 2 min');
+    const g2 = makeGeo();
+    ok(g2.loadCacheText(g.cacheText()) === 5 && g2.st.wx.data.temp === 30.8 && !g2.st.iss.data, 'geo cache: five sources restored, ISS not cached');
+    ok(makeGeo().loadCacheText('garbage') === 0 && makeGeo().loadCacheText('{"wx":{"at":1,"data":{"t":"x"}}}') === 0 &&
+      makeGeo().loadCacheText('[1]') === 0 && makeGeo().loadCacheText('{"kp":{"at":1,"data":{"list":[]}}}') === 0, 'geo cache: bad text ignored');
+    const g3 = makeGeo();
+    const wxNaN = JSON.stringify({ wx: { at: T0, data: Object.assign({}, pw, { uv: NaN }) } });
+    ok(g3.loadCacheText(wxNaN) === 1 && g3.st.wx.data.uv === null, 'geo cache: a missing value survives as null');
+
+    // 11. geek helpers and clock sync
+    const wk = (y, m, d) => { const w = isoWeek(y, m, d); return w.year + '-W' + p2(w.week); };
+    ok(wk(2026, 12, 16) === '2026-W51' && wk(2021, 1, 3) === '2020-W53' && wk(2026, 1, 1) === '2026-W01' &&
+      wk(2027, 1, 1) === '2026-W53' && wk(2024, 12, 30) === '2025-W01', 'ISO week numbers');
+    ok(dayOfYear(2026, 12, 16) === 350 && dayOfYear(2024, 12, 31) === 366 && daysInYear(2024) === 366 &&
+      daysInYear(2100) === 365 && daysInYear(2000) === 366, 'day of year');
+    const gw = gpsWeekTow(Date.UTC(2019, 3, 7) - 18000);
+    ok(gw.week === 2048 && gw.tow === 0 && gpsWeekTow(GPS_EPOCH_S * 1000).week === 0, 'GPS week 2048 starts 2019-04-06 23:59:42 UTC');
+    ok(crc32('123456789') === 0xCBF43926 && crc32('') === 0, 'CRC-32 check value');
+    let s16 = 0xACE1, period = 0;
+    do { s16 = lfsr16Step(s16); period++; } while (s16 !== 0xACE1 && period < 70000);
+    ok(period === 65535, 'LFSR16 period 65535 (' + period + ')');
+    ok(rtcTr(14, 7, 33) === 0x00140733 && hex32(0x6B220125) === '0x6B22_0125' && bin8(33) === '0b0010_0001', 'BCD RTC register and hex/bin');
+    ok(asciiName(0) === 'NUL' && asciiName(27) === 'ESC' && asciiName(33) === "'!'" && asciiName(59) === "';'", 'ASCII names');
+    const tj = { year: 2026, month: 12, day: 16, hour: 10, minute: 16, seconds: 7, milliSeconds: 413, timeZone: 'Asia/Bangkok' };
+    ok(parseTimeApi(tj) === Date.UTC(2026, 11, 16, 3, 16, 7, 413), 'timeapi.io answer to UTC ms');
+    ok(isNaN(parseTimeApi(Object.assign({}, tj, { timeZone: 'UTC' }))) && isNaN(parseTimeApi(Object.assign({}, tj, { seconds: '7' }))) &&
+      isNaN(parseTimeApi(null)), 'timeapi.io: wrong zone or types refused');
+    ok(clockOffset(1000, 1200, 1600) === 500, 'clock offset uses the midpoint of the round trip');
+    const r0 = rollDaily({ date: '2026-12-16', px: 960, clicks: 3, up: 1, down: 2 }, '2026-12-16');
+    const r1 = rollDaily(r0, '2026-12-17'), r2 = rollDaily({ date: '2026-12-16', px: -5, clicks: 1, up: 0, down: 0 }, '2026-12-16');
+    ok(r0.px === 960 && r0.clicks === 3 && r1.px === 0 && r1.clicks === 0 && r1.date === '2026-12-17' && r2.px === 0, 'daily counters: kept today, reset at midnight, bad data reset');
+    const fakeTime = () => {
+      const tt = Date.now() + 1500, z2 = zoneDate(tt, 7);
+      return Promise.resolve({ year: z2.y, month: z2.m, day: z2.d, hour: z2.hh, minute: z2.mm, seconds: z2.ss,
+        milliSeconds: tt % 1000, timeZone: 'Asia/Bangkok' });
+    };
+    const wallT = Date.now();
+    ok(tickTimeSync(wallT, false, fakeTime) === false, 'time sync: nothing while not looking');
+    ok(tickTimeSync(wallT, true, fakeTime) === true, 'time sync: starts');
+    await flush();
+    ok(timeSync.at > 0 && Math.abs(timeSync.offset - 1500) < 300 && timeSync.fails === 0 && timeSync.nextAt === wallT + TIME_EVERY_S * 1000,
+      'time sync: offset ' + timeSync.offset.toFixed(0) + ' ms against a server 1500 ms ahead');
+    ok(clockText(wallT)[0] === (() => { const z3 = zoneDate(wallT + timeSync.offset, 7); return p2(z3.hh) + ':' + p2(z3.mm) + ':' + p2(z3.ss); })(),
+      'big clock shows the synced time');
+    let nCalls = 0;
+    const rtts = [400, 30, 200];
+    const varied = () => { const d = rtts[nCalls++]; return new Promise((r) => setTimeout(r, d)).then(fakeTime); };   // simulated round trips
+    timeSync.nextAt = 0;
+    tickTimeSync(wallT, true, varied);
+    await new Promise((r) => setTimeout(r, 900));
+    ok(nCalls === 3 && timeSync.rtt >= 30 && timeSync.rtt < 150, 'time sync: three readings, the shortest round trip kept (' + timeSync.rtt + ' ms)');
+    const side = clockText(wallT)[1];
+    ok(/PC clock -1\.\d\d s behind/.test(side) && clockText(wallT)[2] === false, 'clock line: PC 1.5 s behind, not yet amber: ' + side.split('\n')[1]);
+    timeSync.offset = 5000;
+    ok(/\+?-5\.00 s behind/.test(clockText(wallT)[1]) && clockText(wallT)[2] === true, 'clock line: amber when off by more than 2 s');
+    timeSync.offset = 1500;
+    ok(tickTimeSync(wallT + TIME_EVERY_S * 1000, true, () => Promise.reject(new Error('down'))) === true, 'time sync: retries when due');
+    await flush();
+    ok(timeSync.fails === 1 && Math.abs(timeSync.offset - 1500) < 300, 'time sync: a failure keeps the last offset');
+    timeSync.offset = 0; timeSync.at = 0; timeSync.fails = 0; timeSync.nextAt = 0;
+
+    // 12. the real panel: line count, width, escaping, fit at 1366x768 and 1920x1080
+    settings.info = true;
+    ok((faderEl.compareDocumentPosition(infoEl) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0, 'info panel is drawn above the idle fade, so it stays on');
+    ok(infoLines(T0).length === INFO_LINES, 'info: fixed line count with no data');
+    geo.loadCacheText(g.cacheText());
+    geo.st.iss.data = g.st.iss.data; geo.st.iss.at = T0;
+    geo.st.wx.fails = 0;
+    const L = infoLines(T0 + 60000);
+    ok(L.length === INFO_LINES && L.every((l) => l[0].length <= INFO_LINE_W), 'info: ' + INFO_LINES + ' lines, none longer than ' + INFO_LINE_W);
+    const cut = L.filter((l) => l[0].endsWith('~')).map((l) => l[0]);
+    ok(cut.length === 0, 'info: no line cut short with real data: ' + cut.join(' | '));
+    geo.st.eq.data = { list: [{ mag: 4.5, place: '<b>x</b>', t: T0, lat: 14, lon: 100 }] };
+    renderInfo(T0 + 60000);
+    ok(infoEl.innerHTML.indexOf('<b>') < 0 && infoEl.textContent.indexOf('<b>x</b>') >= 0, 'info: external text is escaped');
+    geo.loadCacheText(g.cacheText());
+    for (const view of [{ w: 1366, h: 768 }, { w: 1920, h: 1080 }]) {
+      viewOverride = view;
+      resize();
+      renderInfo(T0 + 60000);
+      renderClock(T0 + 60000);
+      const fits = infoEl.scrollWidth <= infoEl.clientWidth && infoEl.scrollHeight <= infoEl.clientHeight;
+      ok(infoEl.style.display === 'block' && fits, 'info fits at ' + view.w + 'x' + view.h + ' (font ' + infoEl.style.fontSize +
+        ', text ' + infoEl.scrollWidth + 'x' + infoEl.scrollHeight + ' in ' + infoEl.clientWidth + 'x' + infoEl.clientHeight + ')');
+      ok(Math.abs(infoEl.offsetWidth - Math.round(view.w * 0.335)) <= 1, 'info box width is 33.5 % at ' + view.w + 'x' + view.h);
+      ok(INFO_TOP + infoEl.offsetHeight <= view.h - INFO_FOOTER_GAP, 'info box ends above the footer line at ' + view.w + 'x' + view.h +
+        ' (bottom ' + (INFO_TOP + infoEl.offsetHeight) + ')');
+      ok(parseFloat(infoEl.style.fontSize) >= 10, 'info font at least 10 px at ' + view.w + 'x' + view.h + ' (' + infoEl.style.fontSize + ')');
+      const gr = gameRect;
+      ok(gameShown && gameEl.style.display === 'block', 'game strip shown at ' + view.w + 'x' + view.h);
+      ok(gr.x >= 0 && gr.y >= 0 && gr.x + gr.w <= view.w - 12 && gr.y + gr.h <= view.h, 'game strip inside the screen at ' + view.w + 'x' + view.h);
+      ok(gr.x > infoEl.offsetLeft + infoEl.offsetWidth, 'game strip clear of the info panel at ' + view.w + 'x' + view.h +
+        ' (info ends ' + (infoEl.offsetLeft + infoEl.offsetWidth) + ', game starts ' + gr.x + ')');
+      ok(gr.w === clamp(Math.round(view.w * 0.26), 300, 520) && gameEl.offsetWidth === gr.w && gameEl.offsetHeight === RUN.H,
+        'game strip size at ' + view.w + 'x' + view.h + ' (' + gameEl.offsetWidth + 'x' + gameEl.offsetHeight + ')');
+    }
+
+    // 13. Trace Runner
+    ok((faderEl.compareDocumentPosition(gameEl) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0, 'game strip is drawn above the idle fade, so it keeps running');
+    ok(parseSettings('{"game":"no"}').game === true && parseSettings('{"game":false}').game === false, 'settings: game flag sanitized');
+    for (const t of [null, '', 'x', '{"best":-5}', '{"best":1.5}', '{"best":"9"}', '[]', 'null']) ok(parseRunBest(t) === 0, 'game best: bad value ignored: ' + t);
+    ok(parseRunBest('{"best":1234}') === 1234, 'game best: good value kept');
+    ok(JUMP_SHORT.length > 0 && JUMP_LONG.length > JUMP_SHORT.length && Math.max.apply(null, JUMP_LONG) + 2 * RUN.R < RUN.GY - 20,
+      'game: long jump higher than short and below the text line');
+    const seeded = (a) => () => { a |= 0; a = a + 0x6D2B79F5 | 0; let q = Math.imul(a ^ a >>> 15, 1 | a); q = q + Math.imul(q ^ q >>> 7, 61 | q) ^ q; return ((q ^ q >>> 14) >>> 0) / 4294967296; };
+    const t0run = performance.now();
+    for (const sd of [[1, 15], [2, 5], [3, 5]]) {
+      let bestCalls = 0;
+      const r = makeRunner({ rng: seeded(sd[0]), width: 400, onBest: () => bestCalls++ });
+      let maxSeen = 0;
+      const types = {};
+      for (let f = 0; f < sd[1] * 3600; f++) {
+        r.step(1 / 60);
+        maxSeen = Math.max(maxSeen, r.st.speed);
+        for (const o of r.st.obs) types[o.type] = 1;
+      }
+      ok(r.st.crashes === 0, 'game autopilot: no crash in ' + sd[1] + ' min, seed ' + sd[0] + ' (crashes ' + r.st.crashes + ', run ' + r.st.runT.toFixed(1) + ' s)');
+      ok(Math.abs(maxSeen - RUN.MAX) < 1e-6, 'game autopilot: top speed reached, seed ' + sd[0]);
+      ok(r.st.gapBad === 0 && r.st.spawned > sd[1] * 30, 'game generator: every gap at least one long jump (' + r.st.spawned + ' groups, bad ' + r.st.gapBad + ')');
+      ok(Object.keys(types).length === Object.keys(RUN_TYPES).length, 'game generator: all part types appear, seed ' + sd[0] + ': ' + Object.keys(types).join(' '));
+      ok(bestCalls === 0 && r.st.best === 0, 'game: autopilot never sets the best score');
+    }
+    const runMs = performance.now() - t0run;
+    ok(runMs < 20000, 'game autopilot simulation time ' + Math.round(runMs) + ' ms');
+    // a player who never jumps hits the first part, the run restarts at base speed
+    const cr = makeRunner({ rng: seeded(9), width: 400 });
+    cr.st.human = true;
+    for (let f = 0; f < 20 * 60 && cr.st.crashes === 0; f++) { cr.st.lastPressT = cr.st.gt; cr.step(1 / 60); }
+    ok(cr.st.crashes === 1 && cr.st.runT < 0.05 && Math.abs(cr.st.speed - RUN.BASE) < 1 && cr.st.obs.length === 0 && cr.st.flashT > 0,
+      'game: no jump = crash on the first part, then an instant restart (crashes ' + cr.st.crashes + ', run ' + cr.st.runT.toFixed(3) + ')');
+    // take over, keep the run, hand back after 5 s without a jump
+    let saved = -1;
+    const hr = makeRunner({ rng: seeded(7), width: 400, onBest: (v) => { saved = v; } });
+    for (let f = 0; f < 600; f++) hr.step(1 / 60);
+    const distBefore = hr.st.dist, crashBefore = hr.st.crashes;
+    hr.press(); hr.step(1 / 60); hr.release();
+    ok(hr.st.human && !hr.st.grounded, 'game: a jump takes over at once and jumps');
+    for (let f = 0; f < Math.round(4.8 * 60); f++) { hr.st.obs = []; hr.step(1 / 60); }
+    ok(hr.st.human, 'game: still yours 4.8 s after the last jump');
+    const yours = hr.humanScore();
+    for (let f = 0; f < 30; f++) { hr.st.obs = []; hr.step(1 / 60); }
+    ok(!hr.st.human && hr.st.crashes === crashBefore && hr.st.dist > distBefore + 500, 'game: autopilot back after 5 s, run kept');
+    ok(yours > 0 && hr.st.best >= yours && saved === hr.st.best, 'game: your run sets the best score (' + hr.st.best + ' mm)');
+    // drawing every part type does not throw
+    const dr = makeRunner({ rng: seeded(4), width: 400 });
+    let xx = 60;
+    for (const n in RUN_TYPES) { const T = RUN_TYPES[n]; dr.st.obs.push({ type: n, x0: xx, x1: xx + T.w, b: T.b || 0, t: T.h }); xx += T.w + 6; }
+    dr.st.flashT = 0.3; dr.st.human = true;
+    let drew = true;
+    try { drawRunner(gctx, dr.st, 400, 1.0); } catch (e) { drew = false; }
+    ok(drew, 'game: every part type draws');
+    // clicks: on the strip = jump, not the mode; elsewhere = the mode
+    const modeClick = current.click;
+    let modeClicks = 0;
+    current.click = () => { modeClicks++; };
+    const wasHuman = runner.st.human;
+    ok(routeClick(gameRect.x + 20, gameRect.y + 50, 0, false) === 'game' && modeClicks === 0 && runner.st.human, 'game: a click on the strip jumps and does not reach the mode');
+    ok(routeClick(gameRect.x + 20, gameRect.y + 50, 0, true) === 'game', 'game: the strip takes a click while the screen is dark');
+    ok(routeClick(W / 2, H / 2, 0, false) === 'mode' && modeClicks === 1, 'game: a click elsewhere goes to the mode');
+    ok(routeClick(W / 2, H / 2, 0, true) === 'none' && modeClicks === 1, 'game: the first click after idle elsewhere only wakes');
+    ok(inGame(gameRect.x + 1, gameRect.y + 1) && !inGame(gameRect.x - 1, gameRect.y + 1), 'game: double-click on the strip does not toggle full screen');
+    current.click = modeClick;
+    runner.release(); runner.st.human = wasHuman;
+    settings.game = false; layoutGame();
+    ok(!gameShown && gameEl.style.display === 'none' && routeClick(gameRect.x + 20, gameRect.y + 50, 0, false) === 'mode', 'game: G hides the strip and gives the clicks back');
+    settings.game = true; layoutGame();
+
+    const pass = fails.length === 0;
+    const line = pass ? 'SELFTEST PASS (' + checks + ' checks)' : 'SELFTEST FAIL: ' + fails.join(' ; ');
+    document.title = line;
+    const pre = document.getElementById('selftest');
+    pre.textContent = line;
+    pre.style.display = 'block';
+    pre.style.color = pass ? '#8f8' : '#f88';
+    return pass;
+  }
+
+  // ---------------------------------------------------------------- start
+  if (SELFTEST) {
+    runSelftest().catch((e) => {
+      document.title = 'SELFTEST FAIL: exception ' + (e && e.stack ? e.stack : e);
+      const pre = document.getElementById('selftest');
+      pre.textContent = document.title; pre.style.display = 'block'; pre.style.color = '#f88';
+    });
+    return;
+  }
+
+  const urlMode = params.get('mode');
+  current = MODES[MODE_ORDER.indexOf(urlMode) >= 0 ? urlMode : settings.mode];
+  loadGeoCache();
+  loadDaily();
+  collectSys();
+  resize();
+  installInput();
+  applyWake();
+  if (DEMO) {      // ?demo&warm=N: run N simulated seconds first, for headless screenshots
+    const warmUp = () => {
+      const warm = clamp(Number(params.get('warm')) || 0, 0, 60);
+      for (let f = 0; f < Math.round(warm * 60); f++) { driveDemo(f / 60); current.step(1 / 60); runner.step(1 / 60); }
+      demoNextClick = 0;
+    };
+    warmUp();
+    window.addEventListener('resize', warmUp);    // headless resizes once after load
+  } else if (params.has('idle')) {     // start already dark, for a screenshot of the idle look
+    lastInputT = nowS() - IDLE_S - 60; bright = 0;
+  } else {
+    showHud();
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
