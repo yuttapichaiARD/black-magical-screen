@@ -8,6 +8,8 @@
   Black Magical Screen: a full-screen black page with quiet mouse effects for FW/HW engineers.
   Modes: 1 Scope, 2 PCB router, 3 Electron field. After 20 s without input the screen fades to black;
   the top-left info panel (key I) and the top-right Trace Runner game (key G, autopilot until you jump) stay on. Clock synced with timeapi.io (time.is forbids scripts).
+  Bottom: worklog strip (key L), timesheet from Idle Detection, kept in an AES-GCM vault (IndexedDB) whose
+  generations are SHA-256 checked on every load and save, falling back to the previous copy on a mismatch.
   Open by double-click, no server and no network needed.
   URL options: ?mode=scope|pcb|field  ?demo (scripted mouse, &warm=N runs N s first)  ?selftest (checks, result in the title)
   Author: YUTTAPICHAI-R083, 2026-12-16
@@ -27,6 +29,11 @@
   #info .h { color: #7fb08a; }
   #info .w { color: #b9a24f; }
   #game { position: fixed; top: 12px; right: auto; display: none; pointer-events: none; }
+  #log { position: fixed; display: none; pointer-events: none; }
+  #logIn {
+    position: fixed; display: none; box-sizing: border-box; height: 15px; padding: 0 4px; outline: none; cursor: text;
+    font: 10px Consolas, "Cascadia Mono", "Courier New", monospace; color: #a8e0b4; background: #06110a; border: 1px solid #2f5a3a;
+  }
   #fader { position: fixed; inset: 0; background: #000; opacity: 0; pointer-events: none; }
   #breath {
     position: fixed; left: 50%; top: 50%; width: 70vmin; height: 70vmin; transform: translate(-50%, -50%);
@@ -57,6 +64,8 @@
 <div id="breath"></div>
 <div id="info"><div class="clk"><span class="big"></span><span class="side"></span></div><div class="txt"></div></div>
 <canvas id="game"></canvas>
+<canvas id="log"></canvas>
+<input id="logIn" autocomplete="off" spellcheck="false">
 <div id="hud"></div>
 <div id="help">BLACK MAGICAL SCREEN
 
@@ -70,6 +79,8 @@ B   breathing glow while idle
 C   clear the current mode
 I   info panel (stays on while idle): clock, Samut Prakan, geek data
 G   trace runner game (Space / Up / click the strip to jump, hold = higher)
+L   worklog strip (bottom): N task, E fix in-out, X holiday/leave,
+    left/right day, PgUp/PgDn 4 weeks, K backup, Shift+K import
 H   this help
 
 No input for 20 s: the screen fades to black.
@@ -95,7 +106,7 @@ Move the mouse to come back.</div>
   const MODE_ORDER = ['scope', 'pcb', 'field'];
   const SETTINGS_KEY = 'black-magical-screen.settings';
   const DEFAULTS = Object.freeze({
-    v: 1, mode: 'scope', breathe: true, wake: false, tdiv: 6, width: 1, charge: 2, attract: true, info: true, game: true
+    v: 1, mode: 'scope', breathe: true, wake: false, tdiv: 6, width: 1, charge: 2, attract: true, info: true, game: true, log: true
   });
 
   const params = new URLSearchParams(location.search);
@@ -116,6 +127,7 @@ Move the mouse to come back.</div>
     if (has('attract') && typeof raw.attract === 'boolean') out.attract = raw.attract;
     if (has('info') && typeof raw.info === 'boolean') out.info = raw.info;
     if (has('game') && typeof raw.game === 'boolean') out.game = raw.game;
+    if (has('log') && typeof raw.log === 'boolean') out.log = raw.log;
     if (has('tdiv') && isIdx(raw.tdiv, TDIV_MS.length)) out.tdiv = raw.tdiv;
     if (has('width') && isIdx(raw.width, PCB_WIDTH_MM.length)) out.width = raw.width;
     if (has('charge') && isIdx(raw.charge, CHARGE_NC.length)) out.charge = raw.charge;
@@ -1282,6 +1294,366 @@ Move the mouse to come back.</div>
     try { window.localStorage.setItem(RUN_KEY, JSON.stringify({ best: best })); } catch (e) { /* storage blocked */ }
   }
 
+  // ---------------------------------------------------------------- worklog (bottom strip) and encrypted vault
+  // Work time comes from the Idle Detection API (system-wide active/idle and screen lock) once allowed, else from
+  // this page's own input. The log lives in an AES-GCM vault in IndexedDB: every generation carries a SHA-256 of
+  // its bytes, checked on every load and read back after every save; a copy that fails gives way to the older one.
+  const WORK = Object.freeze({ tzH: 7, start: 480, lunch0: 720, lunch1: 780, end: 1020 });   // minutes, Mon-Fri
+  const LOG_IDLE_MS = 300000;           // 5 min without input anywhere = idle
+  const LOG_BEAT_MS = 60000;             // open work time is written every minute
+  const LOG_H = 112;
+  const VAULT_KEEP = 20, VAULT_DAYS = 30, VAULT_BAD_KEEP = 5, BACKUP_ITER = 600000;
+  const LOG_TYPES = ['work', 'holiday', 'leave'];
+  const DOW3 = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  function dayNumOf(ms) { return Math.floor((ms + WORK.tzH * 3600000) / DAY_MS); }
+  function numToKey(n) {
+    const d = new Date(n * DAY_MS);
+    return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
+  }
+  function keyToNum(k) { return Date.UTC(+k.slice(0, 4), +k.slice(5, 7) - 1, +k.slice(8, 10)) / DAY_MS; }
+  function numMidnight(n) { return n * DAY_MS - WORK.tzH * 3600000; }
+  function numDow(n) { return new Date(n * DAY_MS).getUTCDay(); }
+  function mondayOf(n) { return n - (numDow(n) + 6) % 7; }
+  function splitAtMidnight(s, e) {
+    const out = [];
+    while (s < e) { const n = dayNumOf(s); const cut = Math.min(e, numMidnight(n + 1)); out.push([s, cut, n]); s = cut; }
+    return out;
+  }
+  function hm(ms) { const m = Math.round(Math.max(0, ms) / 60000); return Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0') + 'm'; }
+  function clockHM(ms) { const z = zoneDate(ms, WORK.tzH); return String(z.hh).padStart(2, '0') + ':' + String(z.mm).padStart(2, '0'); }
+  // '0805-1830', '8:05 - 18:30' -> [485, 1110] minutes of the day, or null.
+  function parseInOut(text) {
+    const m = /^\s*(\d{1,2}):?(\d{2})\s*-\s*(\d{1,2}):?(\d{2})\s*$/.exec(String(text));
+    if (!m || +m[2] > 59 || +m[4] > 59) return null;
+    const a = +m[1] * 60 + +m[2], b = +m[3] * 60 + +m[4];
+    return a < b && b <= 1440 ? [a, b] : null;
+  }
+
+  function emptyLog() { return { v: 1, days: {}, tasks: [], cur: -1 }; }
+  // Field by field: anything malformed is dropped or reset, never trusted.
+  function sanitizeLog(raw) {
+    const out = emptyLog();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    if (Array.isArray(raw.tasks)) for (const t of raw.tasks.slice(0, 500)) out.tasks.push(typeof t === 'string' ? t.slice(0, 60) : '?');
+    const nT = out.tasks.length;
+    if (Number.isInteger(raw.cur) && raw.cur >= -1 && raw.cur < nT) out.cur = raw.cur;
+    const days = raw.days && typeof raw.days === 'object' && !Array.isArray(raw.days) ? raw.days : {};
+    for (const k of Object.keys(days).sort()) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(k) || numToKey(keyToNum(k)) !== k) continue;
+      const d = days[k];
+      if (!d || typeof d !== 'object') continue;
+      const n = keyToNum(k), lo = numMidnight(n), hi = numMidnight(n + 1);
+      const day = { segs: [] };
+      if (Array.isArray(d.segs)) for (const s of d.segs) {
+        if (!Array.isArray(s) || !Number.isFinite(s[0]) || !Number.isFinite(s[1])) continue;
+        const a = Math.max(lo, s[0]), b = Math.min(hi, s[1]);
+        if (!(a < b)) continue;
+        day.segs.push([a, b, Number.isInteger(s[2]) && s[2] >= -1 && s[2] < nT ? s[2] : -1, s[3] === 's' ? 's' : 'p']);
+      }
+      day.segs.sort((x, y) => x[0] - y[0]);
+      if (LOG_TYPES.indexOf(d.type) > 0) day.type = d.type;
+      if (Array.isArray(d.ovr) && Number.isFinite(d.ovr[0]) && Number.isFinite(d.ovr[1]) &&
+        lo <= d.ovr[0] && d.ovr[0] < d.ovr[1] && d.ovr[1] <= hi) day.ovr = [d.ovr[0], d.ovr[1]];
+      if (day.segs.length || day.type || day.ovr) out.days[k] = day;
+    }
+    return out;
+  }
+  // The vault's content check: JSON with the log's shape, or the copy counts as damaged.
+  function parseLogText(text) {
+    const o = JSON.parse(text);
+    if (!o || typeof o !== 'object' || o.v !== 1 || !o.days || typeof o.days !== 'object') throw new Error('content invalid');
+    return sanitizeLog(o);
+  }
+
+  function unionSpans(segs) {
+    const s = segs.map((x) => [x[0], x[1]]).sort((a, b) => a[0] - b[0]);
+    const out = [];
+    for (const x of s) { const l = out[out.length - 1]; if (l && x[0] <= l[1]) l[1] = Math.max(l[1], x[1]); else out.push(x); }
+    return out;
+  }
+  function overlapMs(a, b, lo, hi) { return Math.max(0, Math.min(b, hi) - Math.max(a, lo)); }
+  // One day: in, out, normal (08-12 and 13-17 Mon-Fri), OT (the rest; all of it on weekends, holidays and leave),
+  // 12-13 on workdays counts as neither. extra = pieces [s, e, dayNum, task, src] not yet written (open time).
+  function dayStats(log, n, extra) {
+    const d = log.days[numToKey(n)];
+    const type = d && d.type ? d.type : 'work';
+    const dow = numDow(n);
+    const workday = type === 'work' && dow >= 1 && dow <= 5;
+    const segs = d ? d.segs.slice() : [];
+    if (extra) for (const x of extra) if (x[2] === n) segs.push([x[0], x[1], x[3], x[4]]);
+    const edited = !!(d && d.ovr);
+    const spans = edited ? [[d.ovr[0], d.ovr[1]]] : unionSpans(segs);
+    const mid = numMidnight(n), M = 60000;
+    let normal = 0, ot = 0;
+    for (const sp of spans) {
+      const a = sp[0], b = sp[1];
+      if (!workday) { ot += b - a; continue; }
+      const nm = overlapMs(a, b, mid + WORK.start * M, mid + WORK.lunch0 * M) + overlapMs(a, b, mid + WORK.lunch1 * M, mid + WORK.end * M);
+      normal += nm;
+      ot += b - a - nm - overlapMs(a, b, mid + WORK.lunch0 * M, mid + WORK.lunch1 * M);
+    }
+    const per = new Map();
+    for (const s of segs) per.set(s[2], (per.get(s[2]) || 0) + s[1] - s[0]);
+    const tasks = Array.from(per.entries()).sort((x, y) => y[1] - x[1])
+      .map((e) => [e[0] >= 0 && e[0] < log.tasks.length ? log.tasks[e[0]] : '(no task)', e[1]]);
+    return { n: n, type: type, dow: dow, workday: workday, edited: edited, inMs: spans.length ? spans[0][0] : null,
+      outMs: spans.length ? spans[spans.length - 1][1] : null, normal: normal, ot: ot, work: normal + ot, tasks: tasks };
+  }
+  function logAddSpan(log, s, e, task, src) {
+    for (const p of splitAtMidnight(s, e)) {
+      const k = numToKey(p[2]);
+      const day = log.days[k] || (log.days[k] = { segs: [] });
+      const last = day.segs[day.segs.length - 1];
+      if (last && last[2] === task && last[3] === src && Math.abs(last[1] - p[0]) <= 2000) last[1] = Math.max(last[1], p[1]);
+      else day.segs.push([p[0], p[1], task, src]);
+    }
+  }
+  // Remove written time after cut (idle is only known 5 min late, the minute beats already wrote it).
+  function logTrimAfter(log, cut) {
+    const from = dayNumOf(cut);
+    for (const k of Object.keys(log.days)) {
+      if (keyToNum(k) < from) continue;
+      const d = log.days[k];
+      d.segs = d.segs.filter((s) => s[0] < cut).map((s) => [s[0], Math.min(s[1], cut), s[2], s[3]]);
+      if (!d.segs.length && !d.type && !d.ovr) delete log.days[k];
+    }
+  }
+
+  // Working = the user is active and the screen unlocked (system mode), or this page is visible and had input in
+  // the last 5 min (page mode). Open time is written each minute; an idle report ends it 5 min back.
+  function makeTracker(getLog, onWrite) {
+    const st = { mode: 'page', working: false, start: 0, written: 0, task: -1, src: 'p', user: '', screen: '' };
+    function flush(t) {
+      if (st.working && t > st.written) { logAddSpan(getLog(), st.written, t, st.task, st.src); st.written = t; onWrite(); }
+    }
+    function stop(t) {
+      if (!st.working) return;
+      const end = Math.max(t, st.start);
+      if (end < st.written) { logTrimAfter(getLog(), end); st.written = end; onWrite(); } else flush(end);
+      st.working = false;
+    }
+    function set(w, t, endAt) {
+      if (w && !st.working) { st.working = true; st.start = t; st.written = t; } else if (!w && st.working) stop(endAt);
+    }
+    return {
+      st: st,
+      sys: function (user, screen, t) {
+        if (st.src !== 's') { flush(t); st.src = 's'; }
+        st.mode = 'sys'; st.user = user; st.screen = screen;
+        set(user === 'active' && screen === 'unlocked', t, screen === 'locked' ? t : t - LOG_IDLE_MS);
+      },
+      page: function (t, visible, lastInput) {
+        if (st.mode !== 'page') return;
+        set(visible && t - lastInput < LOG_IDLE_MS, t, visible ? lastInput : t);
+      },
+      beat: function (t) { if (st.working && t - st.written >= LOG_BEAT_MS) flush(t); },
+      setTask: function (i, t) { flush(t); st.task = i; },
+      flush: flush,
+      pending: function (t) {
+        return st.working && t > st.written ? splitAtMidnight(st.written, t).map((p) => [p[0], p[1], p[2], st.task, st.src]) : [];
+      }
+    };
+  }
+
+  function b64(u8) {
+    let s = '';
+    for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function unb64(s) {
+    const b = atob(s), u = new Uint8Array(b.length);
+    for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+    return u;
+  }
+  async function sha256Hex(...parts) {
+    let len = 0;
+    for (const p of parts) len += p.length;
+    const all = new Uint8Array(len);
+    let o = 0;
+    for (const p of parts) { all.set(p, o); o += p.length; }
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-256', all));
+    return Array.from(h, (x) => x.toString(16).padStart(2, '0')).join('');
+  }
+
+  // Storage backends: IndexedDB in the page, a Map in the self test. Records: {gen, at, iv, ct, sha, bad?, why?}.
+  function idbBackend(name) {
+    let dbp = null;
+    const open = () => dbp || (dbp = new Promise((res, rej) => {
+      const q = indexedDB.open(name, 1);
+      q.onupgradeneeded = () => { q.result.createObjectStore('gens', { keyPath: 'gen' }); q.result.createObjectStore('meta'); };
+      q.onsuccess = () => res(q.result);
+      q.onerror = () => rej(q.error);
+    }));
+    const tx = (store, mode, fn) => open().then((db) => new Promise((res, rej) => {
+      const t = db.transaction(store, mode);
+      let out;
+      const r = fn(t.objectStore(store));
+      r.onsuccess = () => { out = r.result; };
+      t.oncomplete = () => res(out);
+      t.onerror = () => rej(t.error);
+      t.onabort = () => rej(t.error);
+    }));
+    return {
+      all: () => tx('gens', 'readonly', (s) => s.getAll()),
+      get: (gen) => tx('gens', 'readonly', (s) => s.get(gen)),
+      put: (rec) => tx('gens', 'readwrite', (s) => s.put(rec)),
+      del: (gen) => tx('gens', 'readwrite', (s) => s.delete(gen)),
+      getMeta: (k) => tx('meta', 'readonly', (s) => s.get(k)),
+      putMeta: (k, v) => tx('meta', 'readwrite', (s) => s.put(v, k))
+    };
+  }
+  function memBackend() {
+    const g = new Map(), m = new Map();
+    const copy = (r) => r && Object.assign({}, r, { iv: new Uint8Array(r.iv), ct: new Uint8Array(r.ct) });
+    return {
+      g: g,
+      all: async () => Array.from(g.values()).map(copy),
+      get: async (n) => copy(g.get(n)),
+      put: async (r) => { g.set(r.gen, copy(r)); },
+      del: async (n) => { g.delete(n); },
+      getMeta: async (k) => m.get(k),
+      putMeta: async (k, v) => { m.set(k, v); }
+    };
+  }
+
+  function makeVault(be, nowFn) {
+    const st = { state: 'loading', gen: 0, sha: '', msg: '', savedAt: 0, maxGen: 0, lastText: null };
+    let key = null;
+    async function getKey() {
+      if (key) return key;
+      key = await be.getMeta('aes');
+      if (!key) {
+        key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+        await be.putMeta('aes', key);
+      }
+      return key;
+    }
+    async function openRec(rec, k) {
+      if (!rec || !(rec.iv instanceof Uint8Array) || !(rec.ct instanceof Uint8Array)) throw new Error('record damaged');
+      if (await sha256Hex(rec.iv, rec.ct) !== rec.sha) throw new Error('hash mismatch');
+      let pt;
+      try { pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, k, rec.ct); } catch (e) { throw new Error('decrypt failed'); }
+      return new TextDecoder().decode(pt);
+    }
+    // Newest good generation first; a failed one is marked bad (kept, never loaded again) and the next older tried.
+    async function load(validate) {
+      const k = await getKey();
+      const recs = (await be.all()).sort((a, b) => b.gen - a.gen);
+      st.maxGen = recs.length ? recs[0].gen : 0;
+      const failed = [];
+      for (const rec of recs) {
+        if (rec.bad) continue;
+        try {
+          const obj = validate(await openRec(rec, k));
+          st.gen = rec.gen; st.sha = rec.sha; st.savedAt = rec.at;
+          st.lastText = JSON.stringify(obj);        // looking is not editing: an unchanged log is never written again
+          st.state = failed.length ? 'restored' : 'ok';
+          st.msg = failed.length ? 'restored gen ' + rec.gen + ' from ' + clockHM(rec.at) + ' ' + numToKey(dayNumOf(rec.at)) +
+            ', newer copy (gen ' + failed[0].gen + ') failed: ' + failed[0].why : '';
+          return obj;
+        } catch (e) {
+          failed.push({ gen: rec.gen, why: e instanceof SyntaxError ? 'content invalid' : e.message });
+          rec.bad = true; rec.why = failed[failed.length - 1].why;
+          try { await be.put(rec); } catch (e2) { /* keep going */ }
+        }
+      }
+      st.state = failed.length ? 'error' : 'ok';
+      st.msg = failed.length ? 'no readable copy (' + failed.length + ' failed, newest: ' + failed[0].why + '), started empty: import a backup (Shift+K)' : '';
+      return null;
+    }
+    async function prune() {
+      const recs = (await be.all()).sort((a, b) => b.gen - a.gen);
+      const keep = new Set(), days = new Set();
+      const now = nowFn();
+      let n = 0, bad = 0;
+      for (const r of recs) {
+        if (r.bad) { if (bad++ < VAULT_BAD_KEEP) keep.add(r.gen); continue; }
+        if (n++ < VAULT_KEEP) keep.add(r.gen);
+        const day = dayNumOf(r.at);
+        if (now - r.at <= VAULT_DAYS * DAY_MS && !days.has(day)) { days.add(day); keep.add(r.gen); }
+      }
+      for (const r of recs) if (!keep.has(r.gen)) await be.del(r.gen);
+    }
+    // A new generation, read back and hash-checked; one retry, then an error the strip shows.
+    async function save(text) {
+      if (text === st.lastText) return false;
+      const k = await getKey();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const gen = st.maxGen + 1;
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, new TextEncoder().encode(text)));
+        const rec = { gen: gen, at: nowFn(), iv: iv, ct: ct, sha: await sha256Hex(iv, ct) };
+        await be.put(rec);
+        st.maxGen = gen;
+        let back = null;
+        try { back = await openRec(await be.get(gen), k); } catch (e) { back = null; }
+        if (back === text) {
+          st.gen = gen; st.sha = rec.sha; st.savedAt = rec.at; st.lastText = text;
+          if (st.state !== 'restored') { st.state = 'ok'; st.msg = ''; }
+          await prune();
+          return true;
+        }
+        rec.bad = true; rec.why = 'read-back hash mismatch';
+        await be.put(rec);
+      }
+      st.state = 'error'; st.msg = 'save failed: the written copy did not read back with the same hash (twice)';
+      return false;
+    }
+    return { st: st, load: load, save: save, prune: prune };
+  }
+
+  // Backup file: PBKDF2-SHA256 from your password, AES-GCM, and a SHA-256 over salt, iv and ciphertext.
+  async function backupKey(pw, salt, iter) {
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: salt, iterations: iter }, base,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function makeBackup(text, pw) {
+    const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+    const k = await backupKey(pw, salt, BACKUP_ITER);
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, new TextEncoder().encode(text)));
+    return JSON.stringify({ format: 'bms-worklog-backup', v: 1, kdf: 'PBKDF2-SHA256', iter: BACKUP_ITER,
+      salt: b64(salt), iv: b64(iv), ct: b64(ct), sha256: await sha256Hex(salt, iv, ct) });
+  }
+  async function readBackup(fileText, pw) {
+    let o, salt, iv, ct;
+    try { o = JSON.parse(fileText); } catch (e) { throw new Error('not a backup file'); }
+    if (!o || o.format !== 'bms-worklog-backup' || o.v !== 1 || !Number.isInteger(o.iter) || o.iter < 100000 || o.iter > 10000000) {
+      throw new Error('not a backup file');
+    }
+    try { salt = unb64(o.salt); iv = unb64(o.iv); ct = unb64(o.ct); } catch (e) { throw new Error('not a backup file'); }
+    if (await sha256Hex(salt, iv, ct) !== o.sha256) throw new Error('hash mismatch: the file is damaged or was changed');
+    const k = await backupKey(pw, salt, o.iter);
+    let pt;
+    try { pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, k, ct); } catch (e) { throw new Error('wrong password'); }
+    return new TextDecoder().decode(pt);
+  }
+
+  // A plausible year of work for ?demo screenshots (never written to the real vault).
+  function demoLog(now, seed) {
+    let a = seed | 0;
+    const rnd = () => { a = a + 0x6D2B79F5 | 0; let q = Math.imul(a ^ a >>> 15, 1 | a); q = q + Math.imul(q ^ q >>> 7, 61 | q) ^ q; return ((q ^ q >>> 14) >>> 0) / 4294967296; };
+    const L = emptyLog();
+    L.tasks = ['CXPI master test', 'Polarion review', 'LEDtools release', 'Yaris PWM bench', 'DFMEA rows'];
+    const today = dayNumOf(now), M = 60000;
+    for (let n = today - 380; n <= today; n++) {
+      const dow = numDow(n), mid = numMidnight(n);
+      const weekend = dow === 0 || dow === 6;
+      if (weekend ? rnd() > 0.1 : rnd() < 0.04) continue;
+      if (!weekend && rnd() < 0.02) { L.days[numToKey(n)] = { segs: [], type: rnd() < 0.5 ? 'holiday' : 'leave' }; continue; }
+      const inM = weekend ? 540 + rnd() * 60 : 465 + rnd() * 40;
+      const outM = weekend ? 660 + rnd() * 180 : 990 + rnd() * (rnd() < 0.3 ? 200 : 60);
+      const t1 = Math.floor(rnd() * 5), t2 = Math.floor(rnd() * 5);
+      const segs = weekend ? [[mid + inM * M, mid + outM * M, t1, 's']] :
+        [[mid + inM * M, mid + 720 * M, t1, 's'], [mid + 780 * M, mid + outM * M, t2, 's']];
+      L.days[numToKey(n)] = { segs: segs.map((s) => [s[0], Math.min(s[1], now), s[2], s[3]]).filter((s) => s[0] < s[1]) };
+    }
+    L.cur = 0;
+    return sanitizeLog(L);
+  }
+
   // ---------------------------------------------------------------- canvas and mode switching
   function resize() {
     DPR = window.devicePixelRatio || 1;
@@ -1295,6 +1667,7 @@ Move the mouse to come back.</div>
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     if (!current.ready) current.reset();
     current.resized();
+    layoutLog();
     layoutInfo();
     layoutGame();
   }
@@ -1683,7 +2056,7 @@ Move the mouse to come back.</div>
       c.font = '100px Consolas, "Cascadia Mono", "Courier New", monospace';
       infoCharRatio = c.measureText('0123456789').width / 1000 || 0.55;
     }
-    const bw = Math.round(W * 0.335), maxH = Math.max(0, H - INFO_TOP - INFO_FOOTER_GAP);
+    const bw = Math.round(W * 0.335), maxH = Math.max(0, H - INFO_TOP - infoFooterGap());
     infoEl.style.width = bw + 'px';
     infoEl.style.height = '';
     infoEl.style.maxHeight = maxH + 'px';
@@ -1716,12 +2089,348 @@ Move the mouse to come back.</div>
   function inGame(x, y) {
     return gameShown && x >= gameRect.x && x < gameRect.x + gameRect.w && y >= gameRect.y && y < gameRect.y + gameRect.h;
   }
-  // A left click on the strip jumps (even while the screen is dark, the strip stays lit); elsewhere the mode gets it.
+  // A left click on a strip acts there (even while the screen is dark, the strips stay lit); elsewhere the mode gets it.
   function routeClick(x, y, button, wasDark) {
+    if (button === 0 && inLog(x, y)) { logClick(x - logRect.x, y - logRect.y, Date.now()); return 'log'; }
     if (button === 0 && inGame(x, y)) { runner.press(); return 'game'; }
     if (button !== 0 || wasDark) return 'none';
     current.click();
     return 'mode';
+  }
+
+  // ---------------------------------------------------------------- worklog runtime
+  const logEl = document.getElementById('log');
+  const lctx = logEl.getContext('2d');
+  const logInEl = document.getElementById('logIn');
+  let log = emptyLog();
+  let logReady = false, logShown = false;
+  let logRect = { x: 12, y: 0, w: 0, h: LOG_H };
+  const logView = { sel: dayNumOf(Date.now()), endMon: mondayOf(dayNumOf(Date.now())), weeks: 53, hits: null };
+  let logDirty = false, logSaveSoon = false, logSaving = false, logLastSave = 0, logRedrawAt = 0;
+  let logInput = null;               // { kind: 'task' | 'edit' | 'export' | 'import', label, payload }
+  let logMsg = { text: '', amber: false, until: 0 };
+  let vault = null, detect = 'page only', idleAsk = false, idleDet = null;
+  let lastInputWall = 0;
+  const tracker = makeTracker(() => log, () => { logDirty = true; });
+
+  function layoutLog() {
+    logShown = settings.log && W >= 700 && H >= 400;
+    logEl.style.display = logShown ? 'block' : 'none';
+    const w = Math.max(1, W - 24), y = H - 12 - LOG_H;
+    logRect = { x: 12, y: y, w: w, h: LOG_H };
+    logEl.style.left = '12px';
+    logEl.style.top = y + 'px';
+    logEl.style.width = w + 'px';
+    logEl.style.height = LOG_H + 'px';
+    const pw = Math.max(1, Math.round(w * DPR)), ph = Math.max(1, Math.round(LOG_H * DPR));
+    if (logEl.width !== pw || logEl.height !== ph) { logEl.width = pw; logEl.height = ph; }
+    lctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    logView.weeks = clamp(Math.floor((w - 30 - 24 - 400) / 11), 13, 53);
+    hudEl.style.bottom = (logShown ? 12 + LOG_H + 6 : 12) + 'px';
+    if (logInput) { if (logShown) placeLogInput(); else closeLogInput(); }
+    logRedrawAt = 0;
+  }
+  function infoFooterGap() { return logShown ? 12 + LOG_H + 6 + 26 : INFO_FOOTER_GAP; }
+  function inLog(x, y) {
+    return logShown && x >= logRect.x && x < logRect.x + logRect.w && y >= logRect.y && y < logRect.y + logRect.h;
+  }
+  function logDetailX() { return 30 + logView.weeks * 11 + 22; }
+  function inRect(x, y, r) { return x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]; }
+  function logClick(x, y, now) {
+    const g = logView.hits;
+    if (!g) return;
+    if (inRect(x, y, g.prev)) logPage(-4, now);
+    else if (inRect(x, y, g.next)) logPage(4, now);
+    else {
+      const col = Math.floor((x - g.gx) / g.P), row = Math.floor((y - g.gy) / g.P);
+      if (col >= 0 && col < g.weeks && row >= 0 && row < 7 && g.first + col * 7 + row <= dayNumOf(now)) logView.sel = g.first + col * 7 + row;
+    }
+    logRedrawAt = 0;
+  }
+  // < > and PgUp/PgDn: four weeks; the window never runs past this week.
+  function logPage(weeks, now) {
+    const today = dayNumOf(now);
+    logView.endMon = Math.min(mondayOf(today), logView.endMon + weeks * 7);
+    const first = logView.endMon - (logView.weeks - 1) * 7;
+    logView.sel = clamp(logView.sel + weeks * 7, first, Math.min(today, logView.endMon + 6));
+    logRedrawAt = 0;
+  }
+  function logMoveSel(d, now) {
+    const today = dayNumOf(now);
+    logView.sel = Math.min(today, logView.sel + d);
+    if (logView.sel > logView.endMon + 6) logView.endMon = mondayOf(logView.sel);
+    if (logView.sel < logView.endMon - (logView.weeks - 1) * 7) logView.endMon = mondayOf(logView.sel) + (logView.weeks - 1) * 7;
+    logRedrawAt = 0;
+  }
+  function markLog(soon) { logDirty = true; if (soon) logSaveSoon = true; logRedrawAt = 0; }
+  function say(text, amber) { logMsg = { text: text, amber: !!amber, until: Date.now() + 10000 }; logRedrawAt = 0; }
+  function shortcutsBlocked(e) { return !!e && e.target === logInEl; }
+
+  function logStatusLine(now) {
+    const st = tracker.st;
+    const det = detect === 'system' ? 'system (' + (st.user || '?') + ', ' + (st.screen || '?') + ')' : detect;
+    let v = 'vault off';
+    if (vault) {
+      const s = vault.st;
+      v = s.state === 'loading' ? 'vault opening..' : 'vault ' + (s.state === 'error' ? 'ERROR' : (s.state === 'restored' ? 'RESTORED' : 'OK')) +
+        (s.gen ? ' gen ' + s.gen + ' sha ' + s.sha.slice(0, 4) + '..' + s.sha.slice(-2) + ' saved ' + clockHM(s.savedAt) : ' (nothing saved yet)');
+    }
+    return 'detect: ' + det + (st.working ? '  working' : '  not working now') + '   ' + v;
+  }
+  function logWarnLine(now) {
+    if (logMsg.text && now < logMsg.until) return [logMsg.text, logMsg.amber];
+    if (vault && (vault.st.state === 'restored' || vault.st.state === 'error') && vault.st.msg) return [vault.st.msg, true];
+    return ['', false];
+  }
+
+  function drawLog(now) {
+    const c = lctx, w = logRect.w, h = LOG_H, v = logView, P = 11, C = 9, gx = 30, gy = 28;
+    const pend = tracker.pending(now);
+    const today = dayNumOf(now);
+    c.clearRect(0, 0, w, h);
+    c.fillStyle = 'rgba(0, 0, 0, 0.55)'; c.fillRect(0, 0, w, h);
+    c.font = '10px Consolas, "Cascadia Mono", "Courier New", monospace';
+    c.textBaseline = 'alphabetic';
+    const cw = c.measureText('0000000000').width / 10 || 5.5;
+    const fit = (t, x) => { const n = Math.max(4, Math.floor((w - x - 6) / cw)); return t.length > n ? t.slice(0, n - 1) + '~' : t; };
+    const first = v.endMon - (v.weeks - 1) * 7;
+    const stats = new Map();
+    let winWork = 0, winOt = 0;
+    for (let n = first; n <= Math.min(today, v.endMon + 6); n++) {
+      const s = dayStats(log, n, pend);
+      stats.set(n, s); winWork += s.work; winOt += s.ot;
+    }
+    const get = (n) => stats.get(n) || dayStats(log, n, pend);
+    const ts = get(today);
+    const fd = new Date(first * DAY_MS), ld = new Date(Math.min(today, v.endMon + 6) * DAY_MS);
+    const taskName = tracker.st.task >= 0 && tracker.st.task < log.tasks.length ? log.tasks[tracker.st.task] : '-';
+    c.fillStyle = '#7fb08a';
+    c.fillText(fit('WORKLOG  ' + MON3[fd.getUTCMonth()] + ' ' + fd.getUTCFullYear() + ' .. ' + MON3[ld.getUTCMonth()] + ' ' + ld.getUTCFullYear() +
+      '    today  in ' + (ts.inMs !== null ? clockHM(ts.inMs) : '--:--') + '  work ' + hm(ts.work) + '  OT ' + hm(ts.ot) +
+      '    task: ' + taskName, 4), 4, 11);
+    // the grid: rows Mon..Sun, one column per week
+    c.fillStyle = '#3f6a4a'; c.font = '9px Consolas, "Cascadia Mono", "Courier New", monospace';
+    c.fillText('Mo', 13, gy + 8); c.fillText('We', 13, gy + 2 * P + 8); c.fillText('Fr', 13, gy + 4 * P + 8);
+    let lastLab = -9;
+    for (let col = 0; col < v.weeks; col++) {
+      for (let r = 0; r < 7; r++) {
+        const d = new Date((first + col * 7 + r) * DAY_MS);
+        if ((d.getUTCDate() === 1 || col === 0 && r === 0) && col - lastLab >= 3) { c.fillText(MON3[d.getUTCMonth()], gx + col * P, gy - 4); lastLab = col; }
+      }
+    }
+    c.font = '10px Consolas, "Cascadia Mono", "Courier New", monospace';
+    for (let col = 0; col < v.weeks; col++) {
+      for (let r = 0; r < 7; r++) {
+        const n = first + col * 7 + r;
+        if (n > today) continue;
+        const s = get(n), x = gx + col * P, y = gy + r * P;
+        c.fillStyle = s.work <= 0 ? (s.workday ? '#142019' : '#0b120d') : s.work < 4 * 3600000 ? '#1d4a2a' : s.work < 8 * 3600000 ? '#2f7a3f' : '#4fb060';
+        c.fillRect(x, y, C, C);
+        if (s.ot >= 60000) { c.fillStyle = s.ot >= 2 * 3600000 ? '#d9a640' : '#9a7a32'; c.fillRect(x, y, C, 3); }
+        const ring = n === v.sel ? '#e8fbff' : n === today ? '#7fb08a' : s.type === 'holiday' ? '#8a7a3a' : s.type === 'leave' ? '#3f6a9a' : '';
+        if (ring) { c.strokeStyle = ring; c.lineWidth = 1; c.strokeRect(x + 0.5, y + 0.5, C - 1, C - 1); }
+      }
+    }
+    c.fillStyle = '#7fb08a';
+    c.fillText('\u25C0', 1, gy + 3 * P + 8);
+    c.fillText('\u25B6', gx + v.weeks * P + 3, gy + 3 * P + 8);
+    v.hits = { gx: gx, gy: gy, P: P, first: first, weeks: v.weeks, prev: [0, gy - 4, 13, 7 * P + 8], next: [gx + v.weeks * P, gy - 4, 16, 7 * P + 8] };
+    // the selected day, its week and month, the window
+    const dx = logDetailX(), s = get(v.sel), sd = new Date(v.sel * DAY_MS);
+    const typeWord = s.type !== 'work' ? s.type : (s.workday ? 'workday' : 'weekend');
+    const outTxt = s.outMs === null ? '--:--' : (v.sel === today && tracker.st.working && !s.edited ? clockHM(s.outMs) + ' (now)' : clockHM(s.outMs));
+    let wk = [0, 0], mo = [0, 0];
+    for (let n = mondayOf(v.sel); n < mondayOf(v.sel) + 7 && n <= today; n++) { const q = get(n); wk[0] += q.work; wk[1] += q.ot; }
+    for (let n = v.sel - sd.getUTCDate() + 1; n <= today; n++) {
+      if (new Date(n * DAY_MS).getUTCMonth() !== sd.getUTCMonth()) break;
+      const q = get(n); mo[0] += q.work; mo[1] += q.ot;
+    }
+    const warn = logWarnLine(now);
+    const lines = [
+      [DOW3[s.dow] + ' ' + sd.getUTCDate() + ' ' + MON3[sd.getUTCMonth()] + ' ' + sd.getUTCFullYear() + '  ' + typeWord +
+        '   in ' + (s.inMs === null ? '--:--' : clockHM(s.inMs)) + '  out ' + outTxt + '  (' + (s.edited ? 'edited' : 'auto') + ')', '#a8e0b4'],
+      ['work ' + hm(s.work) + '   normal ' + hm(s.normal) + '   OT ' + hm(s.ot), s.ot >= 60000 ? '#d9b660' : '#7fb08a'],
+      [s.tasks.length ? s.tasks.slice(0, 5).map((t) => t[0] + ' ' + hm(t[1])).join(' | ') : '(no task time)', '#5f8f6a'],
+      ['week ' + hm(wk[0]) + ' OT ' + hm(wk[1]) + '   month ' + hm(mo[0]) + ' OT ' + hm(mo[1]) + '   window ' + hm(winWork) + ' OT ' + hm(winOt), '#5f8f6a'],
+      [logStatusLine(now), '#3f6a4a'],
+      [warn[0], warn[1] ? '#d9b660' : '#7fb08a']
+    ];
+    for (let i = 0; i < lines.length; i++) { c.fillStyle = lines[i][1]; c.fillText(fit(lines[i][0], dx), dx, 24 + i * 13); }
+    c.fillStyle = logInput ? '#a8e0b4' : '#2f4a3a';
+    c.fillText(fit(logInput ? logInput.label : 'N task  E fix in-out  X holiday/leave  left/right day  PgUp/PgDn or \u25C0\u25B6 4 weeks  K backup  Shift+K import  L hide', dx), dx, 106);
+  }
+
+  function placeLogInput() {
+    const dx = logDetailX();
+    const lw = lctx.measureText(logInput ? logInput.label : '').width + 8;
+    logInEl.style.left = (logRect.x + dx + lw) + 'px';
+    logInEl.style.top = (logRect.y + 96) + 'px';
+    logInEl.style.width = Math.max(120, Math.min(360, logRect.w - dx - lw - 12)) + 'px';
+  }
+  function openLogInput(kind, label, value, payload) {
+    logInput = { kind: kind, label: label, payload: payload };
+    logInEl.type = kind === 'export' || kind === 'import' ? 'password' : 'text';
+    logInEl.value = value || '';
+    logInEl.style.display = 'block';
+    placeLogInput();
+    logInEl.focus();
+    logInEl.select();
+    logRedrawAt = 0;
+  }
+  function closeLogInput() {
+    logInput = null;
+    logInEl.style.display = 'none';
+    logInEl.value = '';
+    if (document.activeElement === logInEl) logInEl.blur();
+    logRedrawAt = 0;
+  }
+  function selDay() {
+    const k = numToKey(logView.sel);
+    return log.days[k] || (log.days[k] = { segs: [] });
+  }
+  function commitLogInput() {
+    const inp = logInput, value = logInEl.value;
+    if (!inp) return;
+    const now = Date.now();
+    if (inp.kind === 'task') {
+      const name = value.trim().slice(0, 60);
+      let idx = name ? log.tasks.indexOf(name) : -1;
+      if (name && idx < 0) { log.tasks.push(name); idx = log.tasks.length - 1; }
+      tracker.setTask(idx, now); log.cur = idx; markLog(true);
+      say(name ? 'task: ' + name : 'no task');
+    } else if (inp.kind === 'edit') {
+      const d = selDay();
+      if (!value.trim()) { delete d.ovr; say('in/out back to automatic'); } else {
+        const p = parseInOut(value);
+        if (!p) { say('type in-out like 0805-1830', true); return; }
+        const mid = numMidnight(logView.sel);
+        d.ovr = [mid + p[0] * 60000, mid + p[1] * 60000];
+        say('in/out set to ' + clockHM(d.ovr[0]) + '-' + clockHM(d.ovr[1]));
+      }
+      markLog(true);
+    } else if (inp.kind === 'export') {
+      if (value.length < 6) { say('backup password: at least 6 characters', true); return; }
+      say('encrypting backup..');
+      makeBackup(JSON.stringify(log), value).then((text) => {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+        a.download = 'bms-worklog-' + numToKey(dayNumOf(now)).replace(/-/g, '') + '.bmsx';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        say('backup saved as ' + a.download + ' (keep the password: it cannot be recovered)');
+      }).catch((e) => say('backup failed: ' + e.message, true));
+    } else if (inp.kind === 'import') {
+      say('checking backup..');
+      readBackup(inp.payload, value).then((text) => {
+        const obj = parseLogText(text);
+        tracker.flush(Date.now());
+        log = obj;
+        tracker.st.task = log.cur;
+        markLog(true);
+        say('backup imported: ' + Object.keys(log.days).length + ' days (the previous copy stays in the vault history)');
+      }).catch((e) => say('import refused: ' + e.message, true));
+    }
+    closeLogInput();
+  }
+  function cycleDayType() {
+    const d = selDay();
+    const next = LOG_TYPES[(LOG_TYPES.indexOf(d.type || 'work') + 1) % LOG_TYPES.length];
+    if (next === 'work') delete d.type; else d.type = next;
+    markLog(true);
+  }
+  function pickBackupFile() {
+    const fi = document.createElement('input');
+    fi.type = 'file'; fi.accept = '.bmsx,application/json';
+    fi.onchange = () => {
+      const f = fi.files && fi.files[0];
+      if (f) f.text().then((t) => openLogInput('import', 'password for ' + f.name.slice(0, 40) + ':', '', t));
+    };
+    fi.click();
+  }
+  // Returns true when the key belonged to the worklog.
+  function logKey(e, now) {
+    const k = e.key;
+    if (k === 'l' || k === 'L') { settings.log = !settings.log; saveSettings(); layoutLog(); layoutInfo(); layoutGame(); return true; }
+    if (!logShown) return false;
+    if (k === 'ArrowLeft' || k === 'ArrowRight') { e.preventDefault(); logMoveSel(k === 'ArrowLeft' ? -1 : 1, now); return true; }
+    if (k === 'PageUp' || k === 'PageDown') { e.preventDefault(); logPage(k === 'PageUp' ? -4 : 4, now); return true; }
+    if (k === 'n' || k === 'N') {
+      e.preventDefault();
+      openLogInput('task', 'task now:', tracker.st.task >= 0 ? log.tasks[tracker.st.task] : '');
+      return true;
+    }
+    if (k === 'e' || k === 'E') {
+      e.preventDefault();
+      const s = dayStats(log, logView.sel, tracker.pending(now));
+      openLogInput('edit', 'in-out for ' + numToKey(logView.sel) + ' (empty = auto):',
+        s.edited ? clockHM(s.inMs).replace(':', '') + '-' + clockHM(s.outMs).replace(':', '') : '');
+      return true;
+    }
+    if (k === 'x' || k === 'X') { cycleDayType(); return true; }
+    if (k === 'k') { e.preventDefault(); openLogInput('export', 'backup password (export):', ''); return true; }
+    if (k === 'K') { pickBackupFile(); return true; }
+    return false;
+  }
+
+  function logTick() {
+    const t = Date.now();
+    if (!logReady) return;
+    if (idleDet && tracker.st.mode !== 'sys') tracker.sys(idleDet.userState, idleDet.screenState, t);
+    tracker.page(t, !document.hidden, lastInputWall);
+    tracker.beat(t);
+    if (logDirty && !logSaving && vault && (logSaveSoon || t - logLastSave >= LOG_BEAT_MS)) {
+      logSaving = true; logDirty = false; logSaveSoon = false; logLastSave = t;
+      vault.save(JSON.stringify(log))
+        .catch((e) => { vault.st.state = 'error'; vault.st.msg = 'save failed: ' + e.message; })
+        .then(() => { logSaving = false; logRedrawAt = 0; });
+    }
+  }
+  function startIdle() {
+    const d = new IdleDetector();
+    d.addEventListener('change', () => { if (logReady) tracker.sys(d.userState, d.screenState, Date.now()); logRedrawAt = 0; });
+    d.start({ threshold: LOG_IDLE_MS }).then(() => {
+      idleDet = d; detect = 'system';
+      if (logReady) tracker.sys(d.userState, d.screenState, Date.now());
+    }).catch((e) => { detect = 'page only (' + e.name + ')'; });
+  }
+  function initIdle() {
+    if (!('IdleDetector' in window)) { detect = 'page only (no Idle Detection in this browser)'; return; }
+    navigator.permissions.query({ name: 'idle-detection' }).then((p) => {
+      if (p.state === 'granted') startIdle();
+      else if (p.state === 'denied') detect = 'page only (Idle Detection blocked)';
+      else { detect = 'page only (click or press a key once to allow system-wide detection)'; idleAsk = true; }
+    }).catch(() => { detect = 'page only'; });
+  }
+  function idleKick() {          // from a click or key press: the browser asks once
+    if (!idleAsk) return;
+    idleAsk = false;
+    IdleDetector.requestPermission().then((r) => {
+      if (r === 'granted') startIdle(); else detect = 'page only (Idle Detection not allowed)';
+    }).catch(() => { detect = 'page only'; });
+  }
+  function startLog() {
+    const be = DEMO ? memBackend() : (window.indexedDB ? idbBackend('bms-vault') : null);
+    if (!be || !(window.crypto && crypto.subtle)) {
+      logReady = true;
+      say('no vault: this browser has no IndexedDB or WebCrypto here, nothing is saved', true);
+      return;
+    }
+    vault = makeVault(be, () => Date.now());
+    let pre = Promise.resolve();
+    if (DEMO) {
+      pre = (async () => {
+        const d = demoLog(Date.now(), 11);
+        await vault.save(JSON.stringify(d));
+        d.cur = 1;
+        await vault.save(JSON.stringify(d));
+        if (params.has('corrupt')) { const r = be.g.get(vault.st.maxGen); r.ct[7] ^= 1; }
+      })();
+    }
+    pre.then(() => vault.load(parseLogText))
+      .then((obj) => { if (obj) log = obj; tracker.st.task = log.cur; logReady = true; logRedrawAt = 0; })
+      .catch((e) => { vault.st.state = 'error'; vault.st.msg = 'vault open failed: ' + e.message; logReady = true; });
+    setInterval(logTick, 1000);
+    if (!DEMO) initIdle();
   }
 
   function toggleFullscreen() {
@@ -1737,7 +2446,7 @@ Move the mouse to come back.</div>
   let wheelAcc = 0;
   let pointerJump = false;
 
-  function poke() { lastInputT = nowS(); }
+  function poke() { lastInputT = nowS(); lastInputWall = Date.now(); }
   function showHud() { hudUntil = nowS() + HUD_S; }
 
   function installInput() {
@@ -1745,6 +2454,8 @@ Move the mouse to come back.</div>
       mouse.x = e.clientX; mouse.y = e.clientY; mouse.inside = true; mouse.seen = true;
       noteMove(e.clientX, e.clientY, e.timeStamp);
       poke(); showHud();
+      const over = inGame(e.clientX, e.clientY) || inLog(e.clientX, e.clientY);    // the page hides the cursor, the strips show it
+      if (document.body.style.cursor !== (over ? 'default' : '')) document.body.style.cursor = over ? 'default' : '';
     });
     document.documentElement.addEventListener('pointerleave', () => {
       mouse.inside = false;
@@ -1754,12 +2465,13 @@ Move the mouse to come back.</div>
       mouse.x = e.clientX; mouse.y = e.clientY; mouse.inside = true; mouse.seen = true;
       const wasDark = bright < 0.5;
       noteCount('clicks');
-      poke(); showHud();
+      poke(); showHud(); idleKick();
+      if (e.target === logInEl) return;
       // the first click after idle only wakes the screen, except on the game strip
       if (routeClick(e.clientX, e.clientY, e.button, wasDark) === 'game') pointerJump = true;
     });
     window.addEventListener('pointerup', () => { if (pointerJump) { pointerJump = false; runner.release(); } });
-    window.addEventListener('dblclick', (e) => { if (!inGame(e.clientX, e.clientY)) toggleFullscreen(); });
+    window.addEventListener('dblclick', (e) => { if (!inGame(e.clientX, e.clientY) && !inLog(e.clientX, e.clientY)) toggleFullscreen(); });
     window.addEventListener('contextmenu', (e) => e.preventDefault());
     window.addEventListener('wheel', (e) => {
       e.preventDefault();
@@ -1776,8 +2488,10 @@ Move the mouse to come back.</div>
     }, { passive: false });
     window.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
-      poke(); showHud();
+      poke(); showHud(); idleKick();
+      if (shortcutsBlocked(e)) return;           // typing into the worklog box
       const k = e.key;
+      if (logKey(e, Date.now())) return;
       if (k === ' ' || k === 'ArrowUp') {
         e.preventDefault();
         if (!e.repeat && gameShown) runner.press();
@@ -1799,7 +2513,14 @@ Move the mouse to come back.</div>
       if (document.visibilityState === 'visible' && settings.wake) applyWake();
       if (document.visibilityState === 'hidden') saveDaily(true);
     });
-    window.addEventListener('pagehide', () => saveDaily(true));
+    window.addEventListener('pagehide', () => {
+      saveDaily(true);
+      if (logReady) { tracker.flush(Date.now()); if (vault) vault.save(JSON.stringify(log)); }
+    });
+    logInEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); commitLogInput(); } else if (e.key === 'Escape') { e.preventDefault(); closeLogInput(); }
+    });
+    logInEl.addEventListener('blur', () => { if (logInput) closeLogInput(); });
   }
 
   // ---------------------------------------------------------------- demo driver (screenshots, no real mouse)
@@ -1839,6 +2560,7 @@ Move the mouse to come back.</div>
     faderEl.style.opacity = (1 - bright).toFixed(3);
     if (bright > 0) { current.step(dt); current.draw(); }
     if (gameShown) { runner.step(dt); drawRunner(gctx, runner.st, gameRect.w, t); }   // runs on while idle
+    if (logShown && t >= logRedrawAt) { drawLog(Date.now()); logRedrawAt = t + 0.5; }
     const glow = settings.breathe ? (1 - bright) * BREATH_PEAK * breathValue(Math.max(0, idleS - IDLE_S)) : 0;
     breathEl.style.opacity = glow.toFixed(4);
     const hudOn = DEMO || (t < hudUntil && bright > 0.5);
@@ -1862,7 +2584,7 @@ Move the mouse to come back.</div>
     const ok = (cond, msg) => { checks++; if (!cond) fails.push(msg); };
     const near = (a, b, tol) => Math.abs(a - b) <= (tol || 1e-6);
     const valid = (s) => MODE_ORDER.indexOf(s.mode) >= 0 && typeof s.breathe === 'boolean' &&
-      typeof s.wake === 'boolean' && typeof s.attract === 'boolean' && typeof s.game === 'boolean' &&
+      typeof s.wake === 'boolean' && typeof s.attract === 'boolean' && typeof s.game === 'boolean' && typeof s.log === 'boolean' &&
       Number.isInteger(s.tdiv) && s.tdiv >= 0 && s.tdiv < TDIV_MS.length &&
       Number.isInteger(s.width) && s.width >= 0 && s.width < PCB_WIDTH_MM.length &&
       Number.isInteger(s.charge) && s.charge >= 0 && s.charge < CHARGE_NC.length;
@@ -2115,6 +2837,7 @@ Move the mouse to come back.</div>
 
     // 12. the real panel: line count, width, escaping, fit at 1366x768 and 1920x1080
     settings.info = true;
+    settings.log = true;
     ok((faderEl.compareDocumentPosition(infoEl) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0, 'info panel is drawn above the idle fade, so it stays on');
     ok(infoLines(T0).length === INFO_LINES, 'info: fixed line count with no data');
     geo.loadCacheText(g.cacheText());
@@ -2137,8 +2860,16 @@ Move the mouse to come back.</div>
       ok(infoEl.style.display === 'block' && fits, 'info fits at ' + view.w + 'x' + view.h + ' (font ' + infoEl.style.fontSize +
         ', text ' + infoEl.scrollWidth + 'x' + infoEl.scrollHeight + ' in ' + infoEl.clientWidth + 'x' + infoEl.clientHeight + ')');
       ok(Math.abs(infoEl.offsetWidth - Math.round(view.w * 0.335)) <= 1, 'info box width is 33.5 % at ' + view.w + 'x' + view.h);
-      ok(INFO_TOP + infoEl.offsetHeight <= view.h - INFO_FOOTER_GAP, 'info box ends above the footer line at ' + view.w + 'x' + view.h +
+      ok(INFO_TOP + infoEl.offsetHeight <= view.h - infoFooterGap(), 'info box ends above the footer line at ' + view.w + 'x' + view.h +
         ' (bottom ' + (INFO_TOP + infoEl.offsetHeight) + ')');
+      // worklog strip: full width at the bottom, the footer HUD above it, the info panel above the HUD
+      const lr = logRect;
+      ok(logShown && logEl.style.display === 'block' && lr.x === 12 && lr.w === view.w - 24 && lr.y + LOG_H === view.h - 12 &&
+        logEl.offsetWidth === lr.w && logEl.offsetHeight === LOG_H, 'worklog strip full width at the bottom at ' + view.w + 'x' + view.h);
+      ok(parseFloat(hudEl.style.bottom) === 12 + LOG_H + 6 && INFO_TOP + infoEl.offsetHeight <= lr.y - 6 - 17,
+        'footer HUD sits above the worklog, info panel above the HUD at ' + view.w + 'x' + view.h);
+      ok(gameRect.y + gameRect.h < lr.y, 'game strip clear of the worklog at ' + view.w + 'x' + view.h);
+      ok(logDetailX() + 380 <= lr.w, 'worklog detail column at least 380 px at ' + view.w + 'x' + view.h + ' (weeks ' + logView.weeks + ')');
       ok(parseFloat(infoEl.style.fontSize) >= 10, 'info font at least 10 px at ' + view.w + 'x' + view.h + ' (' + infoEl.style.fontSize + ')');
       const gr = gameRect;
       ok(gameShown && gameEl.style.display === 'block', 'game strip shown at ' + view.w + 'x' + view.h);
@@ -2219,6 +2950,182 @@ Move the mouse to come back.</div>
     ok(!gameShown && gameEl.style.display === 'none' && routeClick(gameRect.x + 20, gameRect.y + 50, 0, false) === 'mode', 'game: G hides the strip and gives the clicks back');
     settings.game = true; layoutGame();
 
+    // 14. Worklog: day rules, tracker, grid, vault, backup
+    const MIN = 60000, HR = 3600000;
+    const mon = keyToNum('2026-12-21');
+    const at = (n, hh, mm) => numMidnight(n) + (hh * 60 + mm) * MIN;
+    ok(numDow(mon) === 1 && numToKey(mon) === '2026-12-21' && mondayOf(mon + 3) === mon && dayNumOf(at(mon, 0, 0)) === mon &&
+      dayNumOf(at(mon, 0, 0) - 1) === mon - 1, 'worklog: ICT day numbers, Monday of a week');
+    const one = (segs, extra) => { const L = emptyLog(); L.tasks = ['A', 'B']; L.days[numToKey(segs.n)] = Object.assign({ segs: segs.s }, extra || {}); return L; };
+    let ds = dayStats(one({ n: mon, s: [[at(mon, 8, 0), at(mon, 17, 0), 0, 's']] }), mon);
+    ok(ds.normal === 8 * HR && ds.ot === 0 && ds.work === 8 * HR && clockHM(ds.inMs) === '08:00' && clockHM(ds.outMs) === '17:00',
+      'worklog: 08:00-17:00 on a Monday = 8h normal, no OT (' + hm(ds.normal) + ' / ' + hm(ds.ot) + ')');
+    ds = dayStats(one({ n: mon, s: [[at(mon, 7, 0), at(mon, 19, 0), 0, 's']] }), mon);
+    ok(ds.normal === 8 * HR && ds.ot === 3 * HR && ds.work === 11 * HR, 'worklog: 07:00-19:00 = 8h normal + 3h OT, lunch not counted (' + hm(ds.ot) + ')');
+    ds = dayStats(one({ n: mon, s: [[at(mon, 12, 10), at(mon, 12, 50), 0, 's']] }), mon);
+    ok(ds.work === 0, 'worklog: work inside lunch counts as neither');
+    ds = dayStats(one({ n: mon + 5, s: [[at(mon + 5, 9, 0), at(mon + 5, 12, 30), 1, 's']] }), mon + 5);
+    ok(ds.normal === 0 && ds.ot === 3.5 * HR && !ds.workday, 'worklog: Saturday 09:00-12:30 = 3h30m OT');
+    ds = dayStats(one({ n: mon, s: [[at(mon, 9, 0), at(mon, 10, 0), 0, 's']] }, { type: 'holiday' }), mon);
+    ok(ds.ot === HR && ds.normal === 0 && ds.type === 'holiday', 'worklog: work on a holiday is OT');
+    ds = dayStats(one({ n: mon, s: [[at(mon, 9, 0), at(mon, 10, 0), 0, 's']] }, { type: 'leave' }), mon);
+    ok(ds.ot === HR && ds.type === 'leave', 'worklog: work on a leave day is OT');
+    ds = dayStats(one({ n: mon, s: [[at(mon, 9, 0), at(mon, 10, 0), 0, 's']] }, { ovr: [at(mon, 8, 5), at(mon, 18, 30)] }), mon);
+    ok(ds.edited && ds.normal === 7 * HR + 55 * MIN && ds.ot === 90 * MIN && clockHM(ds.inMs) === '08:05' && ds.tasks[0][0] === 'A',
+      'worklog: edited 08:05-18:30 = 7h55m normal + 1h30m OT, task time kept (' + hm(ds.normal) + ' / ' + hm(ds.ot) + ')');
+    const L2 = emptyLog();
+    logAddSpan(L2, at(mon, 23, 30), at(mon + 1, 0, 30), -1, 'p');
+    ok(Object.keys(L2.days).length === 2 && dayStats(L2, mon).ot === 30 * MIN && dayStats(L2, mon + 1).ot === 30 * MIN &&
+      dayStats(L2, mon + 1).normal === 0, 'worklog: a span over midnight is split per day');
+    ok(JSON.stringify(parseInOut('0805-1830')) === '[485,1110]' && JSON.stringify(parseInOut(' 8:05 - 18:30 ')) === '[485,1110]' &&
+      parseInOut('1830-0805') === null && parseInOut('0860-0900') === null && parseInOut('x') === null && parseInOut('2300-2500') === null,
+      'worklog: in-out parsing');
+    const dirty = sanitizeLog({ v: 1, tasks: ['T', 5], cur: 9, days: { '2026-13-40': { segs: [[1, 2]] }, 'junk': 1,
+      '2026-12-21': { segs: [[at(mon, 8, 0), at(mon + 1, 9, 0), 7, 'zz'], ['a', 2], [at(mon, 9, 0), at(mon, 8, 0)]], type: 'bogus', ovr: [5, 1] } } });
+    ok(dirty.tasks.length === 2 && dirty.tasks[1] === '?' && dirty.cur === -1 && Object.keys(dirty.days).join() === '2026-12-21' &&
+      dirty.days['2026-12-21'].segs.length === 1 && dirty.days['2026-12-21'].segs[0][1] === at(mon + 1, 0, 0) &&
+      dirty.days['2026-12-21'].segs[0][2] === -1 && dirty.days['2026-12-21'].segs[0][3] === 'p' &&
+      !dirty.days['2026-12-21'].type && !dirty.days['2026-12-21'].ovr, 'worklog: a garbled log is cleaned field by field');
+    ok(JSON.stringify(sanitizeLog(null)) === JSON.stringify(emptyLog()) && JSON.stringify(sanitizeLog([1])) === JSON.stringify(emptyLog()), 'worklog: non-object = empty log');
+
+    // tracker, fed by fake system and page events
+    let TL = emptyLog(), writes = 0;
+    TL.tasks = ['A'];
+    const tr = makeTracker(() => TL, () => { writes++; });
+    tr.sys('active', 'unlocked', at(mon, 8, 0));
+    for (let m = 1; m <= 125; m++) tr.beat(at(mon, 8, 0) + m * MIN);
+    tr.sys('idle', 'unlocked', at(mon, 10, 5));
+    ok(!tr.st.working && dayStats(TL, mon).work === 2 * HR && clockHM(dayStats(TL, mon).outMs) === '10:00',
+      'worklog tracker: idle reported at 10:05 ends the day at 10:00 (' + hm(dayStats(TL, mon).work) + ')');
+    tr.sys('active', 'unlocked', at(mon, 13, 0));
+    tr.setTask(0, at(mon, 13, 0));
+    for (let m = 1; m <= 60; m++) tr.beat(at(mon, 13, 0) + m * MIN);
+    ok(tr.pending(at(mon, 14, 0) + 30000).length === 1 && dayStats(TL, mon, tr.pending(at(mon, 14, 0) + 30000)).work === 3 * HR + 30000,
+      'worklog tracker: open time counts live before it is written');
+    tr.sys('active', 'locked', at(mon, 14, 0) + 30000);
+    const tds = dayStats(TL, mon);
+    ok(!tr.st.working && tds.work === 3 * HR + 30000 && tds.tasks.length === 2 && tds.tasks[0][0] === '(no task)' && tds.tasks[1][0] === 'A' && tds.tasks[1][1] === HR + 30000,
+      'worklog tracker: lock ends at once, time split per task (' + hm(tds.work) + ', ' + tds.tasks.map((t) => t[0]).join('/') + ')');
+    ok(writes >= 180 && writes <= 200, 'worklog tracker: open time written once a minute (' + writes + ' writes)');
+    TL = emptyLog();
+    const tp = makeTracker(() => TL, () => {});
+    tp.page(at(mon, 9, 0), true, at(mon, 9, 0));
+    for (let m = 1; m <= 10; m++) tp.beat(at(mon, 9, 0) + m * MIN);
+    tp.page(at(mon, 9, 10), true, at(mon, 9, 6));
+    ok(tp.st.working, 'worklog page mode: still working 6 min after the last input');
+    tp.page(at(mon, 9, 10) + 1, true, at(mon, 9, 5) - 1);
+    ok(!tp.st.working && dayStats(TL, mon).work === 5 * MIN - 1, 'worklog page mode: 5 min without input ends at the last input');
+    tp.page(at(mon, 11, 0), true, at(mon, 11, 0));
+    tp.page(at(mon, 11, 2), false, at(mon, 11, 1));
+    ok(!tp.st.working && dayStats(TL, mon).work === 7 * MIN - 1, 'worklog page mode: a hidden page stops at once');
+    tp.sys('active', 'unlocked', at(mon, 11, 3));
+    tp.page(at(mon, 11, 4), false, 0);
+    ok(tp.st.mode === 'sys' && tp.st.working, 'worklog: once system detection runs, the page fallback is ignored');
+
+    // grid: selection, paging, clicks (fixed "now")
+    const nowT = at(mon + 3, 15, 0), today = mon + 3;
+    logView.sel = today; logView.endMon = mondayOf(today);
+    logMoveSel(1, nowT);
+    ok(logView.sel === today, 'worklog grid: cannot select a future day');
+    logMoveSel(-4, nowT);
+    ok(logView.sel === today - 4 && logView.endMon === mondayOf(today), 'worklog grid: left moves one day, window stays');
+    logPage(4, nowT);
+    ok(logView.endMon === mondayOf(today), 'worklog grid: paging never runs past this week');
+    logPage(-4, nowT);
+    ok(logView.endMon === mondayOf(today) - 28 && logView.sel === today - 28, 'worklog grid: PgUp = 4 weeks back');
+    logMoveSel(-((logView.weeks - 1) * 7 + 10), nowT);
+    ok(logView.sel >= logView.endMon - (logView.weeks - 1) * 7 && logView.sel <= logView.endMon + 6, 'worklog grid: the window follows the selection');
+    log = demoLog(nowT, 3);
+    logView.sel = today; logView.endMon = mondayOf(today);
+    let drewLog = true;
+    try { drawLog(nowT); } catch (e) { drewLog = false; fails.push('drawLog threw: ' + e.message); }
+    ok(drewLog && logView.hits && logView.hits.weeks === logView.weeks, 'worklog: strip draws a year of demo data');
+    const hg = logView.hits;
+    logClick(hg.gx + 2 * hg.P + 3, hg.gy + 4 * hg.P + 3, nowT);
+    ok(logView.sel === hg.first + 2 * 7 + 4, 'worklog grid: a click selects that cell');
+    logClick(hg.prev[0] + 3, hg.prev[1] + 20, nowT);
+    ok(logView.endMon === mondayOf(today) - 28, 'worklog grid: the left arrow pages back');
+    ok(shortcutsBlocked({ target: logInEl }) && !shortcutsBlocked({ target: document.body }), 'worklog: shortcuts are off while typing in the box');
+    ok(routeClick(logRect.x + hg.gx + 3, logRect.y + hg.gy + 3, 0, true) === 'log', 'worklog: the strip takes clicks, also while the screen is dark');
+    log = emptyLog();
+
+    // vault: real WebCrypto, in-memory storage
+    let clock = at(mon, 9, 0);
+    const be = memBackend();
+    const v1 = makeVault(be, () => clock);
+    ok(await v1.load(parseLogText) === null && v1.st.state === 'ok', 'vault: a new vault opens empty');
+    const texts = [1, 2, 3].map((i) => { const L = emptyLog(); L.tasks = ['t' + i]; return JSON.stringify(L); });
+    ok(await v1.save(texts[0]) === true && await v1.save(texts[0]) === false && be.g.size === 1, 'vault: an unchanged log is not written again');
+    await v1.save(texts[1]); await v1.save(texts[2]);
+    const raw3 = be.g.get(3);
+    ok(raw3 && raw3.ct.length > 0 && new TextDecoder().decode(raw3.ct).indexOf('t3') < 0 && raw3.sha.length === 64, 'vault: stored bytes are encrypted, SHA-256 kept');
+    let vx = makeVault(be, () => clock);
+    let got = await vx.load(parseLogText);
+    ok(got && got.tasks[0] === 't3' && vx.st.state === 'ok' && vx.st.gen === 3, 'vault: loads the newest generation');
+    be.g.get(3).ct[5] ^= 1;
+    vx = makeVault(be, () => clock);
+    got = await vx.load(parseLogText);
+    ok(got && got.tasks[0] === 't2' && vx.st.state === 'restored' && /gen 3\) failed: hash mismatch/.test(vx.st.msg) && be.g.get(3).bad === true,
+      'vault: a flipped byte fails the hash, gen 2 comes back: ' + vx.st.msg);
+    be.g.get(2).sha = '0'.repeat(64);
+    vx = makeVault(be, () => clock);
+    got = await vx.load(parseLogText);
+    ok(got && got.tasks[0] === 't1' && vx.st.state === 'restored' && /hash mismatch/.test(vx.st.msg), 'vault: a wrong stored hash falls back too');
+    await vx.save('{"v":1,"days":');
+    vx = makeVault(be, () => clock);
+    got = await vx.load(parseLogText);
+    ok(got && got.tasks[0] === 't1' && /content invalid/.test(vx.st.msg), 'vault: a copy whose content is not a log falls back: ' + vx.st.msg);
+    await vx.save(texts[2]);
+    vx = makeVault(be, () => clock);
+    got = await vx.load(parseLogText);
+    ok(got && got.tasks[0] === 't3' && vx.st.state === 'ok', 'vault: the next good save is loaded again (bad copies stay marked)');
+    const be2 = memBackend();
+    const vb = makeVault(be2, () => clock);
+    await vb.save(texts[0]);
+    be2.g.get(1).ct[0] ^= 1;
+    const vb2 = makeVault(be2, () => clock);
+    ok(await vb2.load(parseLogText) === null && vb2.st.state === 'error' && /import a backup/.test(vb2.st.msg), 'vault: no good copy = empty log and an error, no crash');
+    // looking is not editing: a stored copy in another key order loads and is not written back
+    const be3 = memBackend();
+    const vc = makeVault(be3, () => clock);
+    const odd = { cur: -1, tasks: [], days: { '2026-12-22': { segs: [[at(mon + 1, 8, 0), at(mon + 1, 9, 0), -1, 'p']] }, '2026-12-21': { segs: [[at(mon, 8, 0), at(mon, 9, 0), -1, 'p']] } }, v: 1, extra: 1 };
+    await vc.save(JSON.stringify(odd));
+    const vc2 = makeVault(be3, () => clock);
+    const ld = await vc2.load(parseLogText);
+    log = ld;
+    drawLog(at(mon + 1, 10, 0));
+    ok(await vc2.save(JSON.stringify(log)) === false && be3.g.size === 1, 'vault: opening and drawing a log writes nothing');
+    log = emptyLog();
+    // read-back check: storage that hands back other bytes is caught
+    const be4 = memBackend();
+    const realGet = be4.get;
+    be4.get = async (n) => { const r = await realGet(n); if (r) r.ct[3] ^= 1; return r; };
+    const vd = makeVault(be4, () => clock);
+    ok(await vd.save(texts[0]) === false && vd.st.state === 'error' && Array.from(be4.g.values()).every((r) => r.bad), 'vault: a save that reads back wrong is refused and marked bad');
+    // pruning: 20 newest + one per day for 30 days
+    const be5 = memBackend();
+    const ve = makeVault(be5, () => clock);
+    for (let i = 0; i < 40; i++) { clock = at(mon - 39 + i, 9, 0); const L = emptyLog(); L.cur = -1; L.tasks = ['p' + i]; await ve.save(JSON.stringify(L)); }
+    ok(be5.g.size === 31, 'vault: keeps the last 20 plus one per day for 30 days (' + be5.g.size + ' kept of 40)');
+    for (let i = 0; i < 25; i++) { const L = emptyLog(); L.tasks = ['q' + i]; await ve.save(JSON.stringify(L)); }
+    ok(be5.g.size === 20 + 30, 'vault: many saves in one day keep 20 plus the daily copies (' + be5.g.size + ')');
+    // backup file
+    const bk = await makeBackup(texts[1], 'secret-123');
+    ok(await readBackup(bk, 'secret-123') === texts[1], 'backup: round trip with the password');
+    let why = '';
+    try { await readBackup(bk, 'wrong-pass'); } catch (e) { why = e.message; }
+    ok(why === 'wrong password', 'backup: a wrong password is refused (' + why + ')');
+    const bo = JSON.parse(bk);
+    bo.ct = (bo.ct[0] === 'A' ? 'B' : 'A') + bo.ct.slice(1);
+    why = '';
+    try { await readBackup(JSON.stringify(bo), 'secret-123'); } catch (e) { why = e.message; }
+    ok(/^hash mismatch/.test(why), 'backup: a changed file fails its hash (' + why + ')');
+    why = '';
+    try { await readBackup('hello', 'x'); } catch (e) { why = e.message; }
+    ok(why === 'not a backup file', 'backup: another file is refused');
+    ok(parseSettings('{"log":"no"}').log === true && parseSettings('{"log":false}').log === false, 'settings: log flag sanitized');
+    ok((faderEl.compareDocumentPosition(logEl) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0, 'worklog strip is drawn above the idle fade');
+
     const pass = fails.length === 0;
     const line = pass ? 'SELFTEST PASS (' + checks + ' checks)' : 'SELFTEST FAIL: ' + fails.join(' ; ');
     document.title = line;
@@ -2247,6 +3154,7 @@ Move the mouse to come back.</div>
   resize();
   installInput();
   applyWake();
+  startLog();
   if (DEMO) {      // ?demo&warm=N: run N simulated seconds first, for headless screenshots
     const warmUp = () => {
       const warm = clamp(Number(params.get('warm')) || 0, 0, 60);
