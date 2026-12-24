@@ -31,8 +31,8 @@
   #game { position: fixed; top: 12px; right: auto; display: none; pointer-events: none; }
   #log { position: fixed; display: none; pointer-events: none; }
   #logIn {
-    position: fixed; display: none; box-sizing: border-box; height: 15px; padding: 0 4px; outline: none; cursor: text;
-    font: 10px Consolas, "Cascadia Mono", "Courier New", monospace; color: #a8e0b4; background: #06110a; border: 1px solid #2f5a3a;
+    position: fixed; display: none; box-sizing: border-box; height: 19px; padding: 0 4px; outline: none; cursor: text;
+    font: 12px Consolas, "Cascadia Mono", "Courier New", monospace; color: #a8e0b4; background: #06110a; border: 1px solid #2f5a3a;
   }
   #fader { position: fixed; inset: 0; background: #000; opacity: 0; pointer-events: none; }
   #breath {
@@ -79,7 +79,8 @@ B   breathing glow while idle
 C   clear the current mode
 I   info panel (stays on while idle): clock, Samut Prakan, geek data
 G   trace runner game (Space / Up / click the strip to jump, hold = higher)
-L   worklog strip (bottom): N task, E fix in-out, X holiday/leave,
+L   worklog strip (bottom): N task now, T task time on the selected day
+    (name 2h30m, 0 = remove, - = auto), E fix in-out, X holiday/leave,
     left/right day, PgUp/PgDn 4 weeks, K backup, Shift+K import
 H   this help
 
@@ -1301,7 +1302,10 @@ Move the mouse to come back.</div>
   const WORK = Object.freeze({ tzH: 7, start: 480, lunch0: 720, lunch1: 780, end: 1020 });   // minutes, Mon-Fri
   const LOG_IDLE_MS = 300000;           // 5 min without input anywhere = idle
   const LOG_BEAT_MS = 60000;             // open work time is written every minute
-  const LOG_H = 112;
+  // strip geometry: 150 px high, 12 px cells on a 15 px pitch, 12 px text; the detail column keeps at least 560 px
+  const LOG_H = 150, LOG_P = 15, LOG_C = 12, LOG_GX = 34, LOG_GY = 36, LOG_DETAIL_MIN = 560;
+  const LOG_FONT = '12px Consolas, "Cascadia Mono", "Courier New", monospace';
+  const LOG_FONT_SMALL = '11px Consolas, "Cascadia Mono", "Courier New", monospace';
   const VAULT_KEEP = 20, VAULT_DAYS = 30, VAULT_BAD_KEEP = 5, BACKUP_ITER = 600000;
   const LOG_TYPES = ['work', 'holiday', 'leave'];
   const DOW3 = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -1331,6 +1335,22 @@ Move the mouse to come back.</div>
     return a < b && b <= 1440 ? [a, b] : null;
   }
 
+  // T on a day: 'CXPI test 2h30m', '2h', '45m', '2:30', '2.5' (hours), '0' (remove), '-' (back to automatic).
+  function parseTaskTime(text) {
+    const m = /^\s*(.+?)\s+(-|\d+(?:\.\d+)?h(?:\s*\d{1,2}m)?|\d+m|\d{1,2}:\d{2}|\d+(?:\.\d+)?)\s*$/.exec(String(text));
+    if (!m) return null;
+    const name = m[1].trim().slice(0, 60), t = m[2];
+    if (!name) return null;
+    if (t === '-') return { name: name, ms: null };
+    let q, mins;
+    if ((q = /^(\d+(?:\.\d+)?)h(?:\s*(\d{1,2})m)?$/.exec(t))) mins = parseFloat(q[1]) * 60 + (q[2] ? +q[2] : 0);
+    else if ((q = /^(\d+)m$/.exec(t))) mins = +q[1];
+    else if ((q = /^(\d{1,2}):(\d{2})$/.exec(t))) { if (+q[2] > 59) return null; mins = +q[1] * 60 + +q[2]; }
+    else mins = parseFloat(t) * 60;
+    if (!Number.isFinite(mins) || mins < 0 || mins > 1440) return null;
+    return { name: name, ms: Math.round(mins) * 60000 };
+  }
+
   function emptyLog() { return { v: 1, days: {}, tasks: [], cur: -1 }; }
   // Field by field: anything malformed is dropped or reset, never trusted.
   function sanitizeLog(raw) {
@@ -1356,7 +1376,15 @@ Move the mouse to come back.</div>
       if (LOG_TYPES.indexOf(d.type) > 0) day.type = d.type;
       if (Array.isArray(d.ovr) && Number.isFinite(d.ovr[0]) && Number.isFinite(d.ovr[1]) &&
         lo <= d.ovr[0] && d.ovr[0] < d.ovr[1] && d.ovr[1] <= hi) day.ovr = [d.ovr[0], d.ovr[1]];
-      if (day.segs.length || day.type || day.ovr) out.days[k] = day;
+      if (d.mt && typeof d.mt === 'object' && !Array.isArray(d.mt)) {         // hand-set task time: {taskIndex: ms}
+        const mt = {};
+        for (const tk of Object.keys(d.mt)) {
+          const ti = Number(tk), ms = d.mt[tk];
+          if (Number.isInteger(ti) && String(ti) === tk && ti >= -1 && ti < nT && Number.isFinite(ms) && ms >= 0 && ms <= DAY_MS) mt[tk] = ms;
+        }
+        if (Object.keys(mt).length) day.mt = mt;
+      }
+      if (day.segs.length || day.type || day.ovr || day.mt) out.days[k] = day;
     }
     return out;
   }
@@ -1394,10 +1422,11 @@ Move the mouse to come back.</div>
       normal += nm;
       ot += b - a - nm - overlapMs(a, b, mid + WORK.lunch0 * M, mid + WORK.lunch1 * M);
     }
-    const per = new Map();
+    const per = new Map(), hand = new Set();
     for (const s of segs) per.set(s[2], (per.get(s[2]) || 0) + s[1] - s[0]);
-    const tasks = Array.from(per.entries()).sort((x, y) => y[1] - x[1])
-      .map((e) => [e[0] >= 0 && e[0] < log.tasks.length ? log.tasks[e[0]] : '(no task)', e[1]]);
+    if (d && d.mt) for (const tk of Object.keys(d.mt)) { per.set(Number(tk), d.mt[tk]); hand.add(Number(tk)); }   // hand-set time wins
+    const tasks = Array.from(per.entries()).filter((e) => e[1] > 0).sort((x, y) => y[1] - x[1])
+      .map((e) => [e[0] >= 0 && e[0] < log.tasks.length ? log.tasks[e[0]] : '(no task)', e[1], hand.has(e[0])]);
     return { n: n, type: type, dow: dow, workday: workday, edited: edited, inMs: spans.length ? spans[0][0] : null,
       outMs: spans.length ? spans[spans.length - 1][1] : null, normal: normal, ot: ot, work: normal + ot, tasks: tasks };
   }
@@ -1417,7 +1446,7 @@ Move the mouse to come back.</div>
       if (keyToNum(k) < from) continue;
       const d = log.days[k];
       d.segs = d.segs.filter((s) => s[0] < cut).map((s) => [s[0], Math.min(s[1], cut), s[2], s[3]]);
-      if (!d.segs.length && !d.type && !d.ovr) delete log.days[k];
+      if (!d.segs.length && !d.type && !d.ovr && !d.mt) delete log.days[k];
     }
   }
 
@@ -2125,7 +2154,7 @@ Move the mouse to come back.</div>
     const pw = Math.max(1, Math.round(w * DPR)), ph = Math.max(1, Math.round(LOG_H * DPR));
     if (logEl.width !== pw || logEl.height !== ph) { logEl.width = pw; logEl.height = ph; }
     lctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    logView.weeks = clamp(Math.floor((w - 30 - 24 - 400) / 11), 13, 53);
+    logView.weeks = clamp(Math.floor((w - LOG_GX - 26 - LOG_DETAIL_MIN) / LOG_P), 13, 53);
     hudEl.style.bottom = (logShown ? 12 + LOG_H + 6 : 12) + 'px';
     if (logInput) { if (logShown) placeLogInput(); else closeLogInput(); }
     logRedrawAt = 0;
@@ -2134,7 +2163,7 @@ Move the mouse to come back.</div>
   function inLog(x, y) {
     return logShown && x >= logRect.x && x < logRect.x + logRect.w && y >= logRect.y && y < logRect.y + logRect.h;
   }
-  function logDetailX() { return 30 + logView.weeks * 11 + 22; }
+  function logDetailX() { return LOG_GX + logView.weeks * LOG_P + 26; }
   function inRect(x, y, r) { return x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]; }
   function logClick(x, y, now) {
     const g = logView.hits;
@@ -2184,12 +2213,12 @@ Move the mouse to come back.</div>
   }
 
   function drawLog(now) {
-    const c = lctx, w = logRect.w, h = LOG_H, v = logView, P = 11, C = 9, gx = 30, gy = 28;
+    const c = lctx, w = logRect.w, h = LOG_H, v = logView, P = LOG_P, C = LOG_C, gx = LOG_GX, gy = LOG_GY;
     const pend = tracker.pending(now);
     const today = dayNumOf(now);
     c.clearRect(0, 0, w, h);
     c.fillStyle = 'rgba(0, 0, 0, 0.55)'; c.fillRect(0, 0, w, h);
-    c.font = '10px Consolas, "Cascadia Mono", "Courier New", monospace';
+    c.font = LOG_FONT;
     c.textBaseline = 'alphabetic';
     const cw = c.measureText('0000000000').width / 10 || 5.5;
     const fit = (t, x) => { const n = Math.max(4, Math.floor((w - x - 6) / cw)); return t.length > n ? t.slice(0, n - 1) + '~' : t; };
@@ -2207,18 +2236,18 @@ Move the mouse to come back.</div>
     c.fillStyle = '#7fb08a';
     c.fillText(fit('WORKLOG  ' + MON3[fd.getUTCMonth()] + ' ' + fd.getUTCFullYear() + ' .. ' + MON3[ld.getUTCMonth()] + ' ' + ld.getUTCFullYear() +
       '    today  in ' + (ts.inMs !== null ? clockHM(ts.inMs) : '--:--') + '  work ' + hm(ts.work) + '  OT ' + hm(ts.ot) +
-      '    task: ' + taskName, 4), 4, 11);
+      '    task: ' + taskName, 4), 4, 14);
     // the grid: rows Mon..Sun, one column per week
-    c.fillStyle = '#3f6a4a'; c.font = '9px Consolas, "Cascadia Mono", "Courier New", monospace';
-    c.fillText('Mo', 13, gy + 8); c.fillText('We', 13, gy + 2 * P + 8); c.fillText('Fr', 13, gy + 4 * P + 8);
+    c.fillStyle = '#3f6a4a'; c.font = LOG_FONT_SMALL;
+    c.fillText('Mo', 14, gy + C - 2); c.fillText('We', 14, gy + 2 * P + C - 2); c.fillText('Fr', 14, gy + 4 * P + C - 2);
     let lastLab = -9;
     for (let col = 0; col < v.weeks; col++) {
       for (let r = 0; r < 7; r++) {
         const d = new Date((first + col * 7 + r) * DAY_MS);
-        if ((d.getUTCDate() === 1 || col === 0 && r === 0) && col - lastLab >= 3) { c.fillText(MON3[d.getUTCMonth()], gx + col * P, gy - 4); lastLab = col; }
+        if ((d.getUTCDate() === 1 || col === 0 && r === 0) && col - lastLab >= 3) { c.fillText(MON3[d.getUTCMonth()], gx + col * P, gy - 5); lastLab = col; }
       }
     }
-    c.font = '10px Consolas, "Cascadia Mono", "Courier New", monospace';
+    c.font = LOG_FONT;
     for (let col = 0; col < v.weeks; col++) {
       for (let r = 0; r < 7; r++) {
         const n = first + col * 7 + r;
@@ -2226,15 +2255,15 @@ Move the mouse to come back.</div>
         const s = get(n), x = gx + col * P, y = gy + r * P;
         c.fillStyle = s.work <= 0 ? (s.workday ? '#142019' : '#0b120d') : s.work < 4 * 3600000 ? '#1d4a2a' : s.work < 8 * 3600000 ? '#2f7a3f' : '#4fb060';
         c.fillRect(x, y, C, C);
-        if (s.ot >= 60000) { c.fillStyle = s.ot >= 2 * 3600000 ? '#d9a640' : '#9a7a32'; c.fillRect(x, y, C, 3); }
+        if (s.ot >= 60000) { c.fillStyle = s.ot >= 2 * 3600000 ? '#d9a640' : '#9a7a32'; c.fillRect(x, y, C, 4); }
         const ring = n === v.sel ? '#e8fbff' : n === today ? '#7fb08a' : s.type === 'holiday' ? '#8a7a3a' : s.type === 'leave' ? '#3f6a9a' : '';
         if (ring) { c.strokeStyle = ring; c.lineWidth = 1; c.strokeRect(x + 0.5, y + 0.5, C - 1, C - 1); }
       }
     }
     c.fillStyle = '#7fb08a';
-    c.fillText('\u25C0', 1, gy + 3 * P + 8);
-    c.fillText('\u25B6', gx + v.weeks * P + 3, gy + 3 * P + 8);
-    v.hits = { gx: gx, gy: gy, P: P, first: first, weeks: v.weeks, prev: [0, gy - 4, 13, 7 * P + 8], next: [gx + v.weeks * P, gy - 4, 16, 7 * P + 8] };
+    c.fillText('\u25C0', 1, gy + 3 * P + C - 1);
+    c.fillText('\u25B6', gx + v.weeks * P + 3, gy + 3 * P + C - 1);
+    v.hits = { gx: gx, gy: gy, P: P, first: first, weeks: v.weeks, prev: [0, gy - 6, 13, 7 * P + 10], next: [gx + v.weeks * P, gy - 6, 20, 7 * P + 10] };
     // the selected day, its week and month, the window
     const dx = logDetailX(), s = get(v.sel), sd = new Date(v.sel * DAY_MS);
     const typeWord = s.type !== 'work' ? s.type : (s.workday ? 'workday' : 'weekend');
@@ -2250,21 +2279,22 @@ Move the mouse to come back.</div>
       [DOW3[s.dow] + ' ' + sd.getUTCDate() + ' ' + MON3[sd.getUTCMonth()] + ' ' + sd.getUTCFullYear() + '  ' + typeWord +
         '   in ' + (s.inMs === null ? '--:--' : clockHM(s.inMs)) + '  out ' + outTxt + '  (' + (s.edited ? 'edited' : 'auto') + ')', '#a8e0b4'],
       ['work ' + hm(s.work) + '   normal ' + hm(s.normal) + '   OT ' + hm(s.ot), s.ot >= 60000 ? '#d9b660' : '#7fb08a'],
-      [s.tasks.length ? s.tasks.slice(0, 5).map((t) => t[0] + ' ' + hm(t[1])).join(' | ') : '(no task time)', '#5f8f6a'],
+      [s.tasks.length ? s.tasks.slice(0, 6).map((t) => t[0] + (t[2] ? '*' : '') + ' ' + hm(t[1])).join(' | ') +
+        (s.tasks.some((t) => t[2]) ? '   (* edited)' : '') : '(no task time: T to add)', '#7fb08a'],
       ['week ' + hm(wk[0]) + ' OT ' + hm(wk[1]) + '   month ' + hm(mo[0]) + ' OT ' + hm(mo[1]) + '   window ' + hm(winWork) + ' OT ' + hm(winOt), '#5f8f6a'],
       [logStatusLine(now), '#3f6a4a'],
       [warn[0], warn[1] ? '#d9b660' : '#7fb08a']
     ];
-    for (let i = 0; i < lines.length; i++) { c.fillStyle = lines[i][1]; c.fillText(fit(lines[i][0], dx), dx, 24 + i * 13); }
-    c.fillStyle = logInput ? '#a8e0b4' : '#2f4a3a';
-    c.fillText(fit(logInput ? logInput.label : 'N task  E fix in-out  X holiday/leave  left/right day  PgUp/PgDn or \u25C0\u25B6 4 weeks  K backup  Shift+K import  L hide', dx), dx, 106);
+    for (let i = 0; i < lines.length; i++) { c.fillStyle = lines[i][1]; c.fillText(fit(lines[i][0], dx), dx, 30 + i * 17); }
+    c.fillStyle = logInput ? '#a8e0b4' : '#3f6a4a';
+    c.fillText(fit(logInput ? logInput.label : 'T day tasks  N task now  E in-out  X day type  PgUp/PgDn  K backup  L hide', dx), dx, LOG_H - 8);
   }
 
   function placeLogInput() {
     const dx = logDetailX();
     const lw = lctx.measureText(logInput ? logInput.label : '').width + 8;
     logInEl.style.left = (logRect.x + dx + lw) + 'px';
-    logInEl.style.top = (logRect.y + 96) + 'px';
+    logInEl.style.top = (logRect.y + LOG_H - 22) + 'px';
     logInEl.style.width = Math.max(120, Math.min(360, logRect.w - dx - lw - 12)) + 'px';
   }
   function openLogInput(kind, label, value, payload) {
@@ -2298,6 +2328,11 @@ Move the mouse to come back.</div>
       if (name && idx < 0) { log.tasks.push(name); idx = log.tasks.length - 1; }
       tracker.setTask(idx, now); log.cur = idx; markLog(true);
       say(name ? 'task: ' + name : 'no task');
+    } else if (inp.kind === 'tasks') {
+      const r = setDayTask(log, logView.sel, value);
+      if (!r) { say('type a task and its time, like: CXPI test 2h30m  (0 = remove, - = back to auto)', true); return; }
+      say(r);
+      markLog(true);
     } else if (inp.kind === 'edit') {
       const d = selDay();
       if (!value.trim()) { delete d.ovr; say('in/out back to automatic'); } else {
@@ -2332,6 +2367,26 @@ Move the mouse to come back.</div>
     }
     closeLogInput();
   }
+  // Set, remove ('0') or hand back ('-') one task's time on day n; returns what it did, or null for bad input.
+  function setDayTask(L, n, text) {
+    const p = parseTaskTime(text);
+    if (!p) return null;
+    const low = p.name.toLowerCase();
+    let idx = low === '(no task)' ? -1 : L.tasks.findIndex((t) => t.toLowerCase() === low);
+    if (idx < 0 && low !== '(no task)') {
+      if (p.ms === null) return 'no task named ' + p.name + ' on this day';
+      L.tasks.push(p.name); idx = L.tasks.length - 1;
+    }
+    const k = numToKey(n);
+    const d = L.days[k] || (L.days[k] = { segs: [] });
+    if (p.ms === null) {
+      if (d.mt) { delete d.mt[idx]; if (!Object.keys(d.mt).length) delete d.mt; }
+      return (idx >= 0 ? L.tasks[idx] : '(no task)') + ' on ' + k + ': back to automatic';
+    }
+    d.mt = d.mt || {};
+    d.mt[idx] = p.ms;
+    return (idx >= 0 ? L.tasks[idx] : '(no task)') + ' on ' + k + ': ' + (p.ms ? hm(p.ms) : 'removed');
+  }
   function cycleDayType() {
     const d = selDay();
     const next = LOG_TYPES[(LOG_TYPES.indexOf(d.type || 'work') + 1) % LOG_TYPES.length];
@@ -2364,6 +2419,11 @@ Move the mouse to come back.</div>
       const s = dayStats(log, logView.sel, tracker.pending(now));
       openLogInput('edit', 'in-out for ' + numToKey(logView.sel) + ' (empty = auto):',
         s.edited ? clockHM(s.inMs).replace(':', '') + '-' + clockHM(s.outMs).replace(':', '') : '');
+      return true;
+    }
+    if (k === 't' || k === 'T') {
+      e.preventDefault();
+      openLogInput('tasks', 'task time on ' + numToKey(logView.sel) + ' (name 2h30m, 0 = remove, - = auto):', '');
       return true;
     }
     if (k === 'x' || k === 'X') { cycleDayType(); return true; }
@@ -2869,7 +2929,7 @@ Move the mouse to come back.</div>
       ok(parseFloat(hudEl.style.bottom) === 12 + LOG_H + 6 && INFO_TOP + infoEl.offsetHeight <= lr.y - 6 - 17,
         'footer HUD sits above the worklog, info panel above the HUD at ' + view.w + 'x' + view.h);
       ok(gameRect.y + gameRect.h < lr.y, 'game strip clear of the worklog at ' + view.w + 'x' + view.h);
-      ok(logDetailX() + 380 <= lr.w, 'worklog detail column at least 380 px at ' + view.w + 'x' + view.h + ' (weeks ' + logView.weeks + ')');
+      ok(logDetailX() + LOG_DETAIL_MIN <= lr.w && logView.weeks >= 45, 'worklog detail column at least ' + LOG_DETAIL_MIN + ' px, 45+ weeks at ' + view.w + 'x' + view.h + ' (weeks ' + logView.weeks + ')');
       ok(parseFloat(infoEl.style.fontSize) >= 10, 'info font at least 10 px at ' + view.w + 'x' + view.h + ' (' + infoEl.style.fontSize + ')');
       const gr = gameRect;
       ok(gameShown && gameEl.style.display === 'block', 'game strip shown at ' + view.w + 'x' + view.h);
@@ -2987,6 +3047,33 @@ Move the mouse to come back.</div>
       dirty.days['2026-12-21'].segs[0][2] === -1 && dirty.days['2026-12-21'].segs[0][3] === 'p' &&
       !dirty.days['2026-12-21'].type && !dirty.days['2026-12-21'].ovr, 'worklog: a garbled log is cleaned field by field');
     ok(JSON.stringify(sanitizeLog(null)) === JSON.stringify(emptyLog()) && JSON.stringify(sanitizeLog([1])) === JSON.stringify(emptyLog()), 'worklog: non-object = empty log');
+    // T: hand-set task time on a past day
+    const ptt = (t) => JSON.stringify(parseTaskTime(t));
+    ok(ptt('CXPI test 2h30m') === '{"name":"CXPI test","ms":9000000}' && ptt('A 2h 15m') === '{"name":"A","ms":8100000}' &&
+      ptt('LIN 2 45m') === '{"name":"LIN 2","ms":2700000}' && ptt('B 1:30') === '{"name":"B","ms":5400000}' &&
+      ptt('B 2.5') === '{"name":"B","ms":9000000}' && ptt('B 0') === '{"name":"B","ms":0}' && ptt('B -') === '{"name":"B","ms":null}' &&
+      parseTaskTime('2h') === null && parseTaskTime('B 25h') === null && parseTaskTime('B 1:75') === null && parseTaskTime('') === null,
+      'worklog T: task-time parsing');
+    const TT = emptyLog();
+    TT.tasks = ['A', 'B'];
+    TT.days[numToKey(mon)] = { segs: [[at(mon, 8, 0), at(mon, 10, 0), 0, 's'], [at(mon, 10, 0), at(mon, 11, 0), 1, 's']] };
+    const tnames = () => dayStats(TT, mon).tasks.map((t) => t[0] + (t[2] ? '*' : '') + '=' + hm(t[1])).join(' ');
+    ok(setDayTask(TT, mon, 'a 3h') !== null && tnames() === 'A*=3h00m B=1h00m', 'worklog T: set a task\'s time, any letter case (' + tnames() + ')');
+    setDayTask(TT, mon, 'B 0');
+    ok(tnames() === 'A*=3h00m', 'worklog T: 0 removes a task from the day (' + tnames() + ')');
+    setDayTask(TT, mon, 'Polarion review 45m');
+    ok(TT.tasks[2] === 'Polarion review' && tnames() === 'A*=3h00m Polarion review*=0h45m', 'worklog T: a new name becomes a task (' + tnames() + ')');
+    setDayTask(TT, mon, 'A -'); setDayTask(TT, mon, 'B -');
+    ok(tnames() === 'A=2h00m B=1h00m Polarion review*=0h45m', 'worklog T: - gives a task back to automatic (' + tnames() + ')');
+    ok(dayStats(TT, mon).work === 3 * HR, 'worklog T: task time does not change in/out or work hours');
+    ok(/no task named/.test(setDayTask(TT, mon, 'Nope -')) && TT.tasks.length === 3 && setDayTask(TT, mon, 'just words') === null,
+      'worklog T: unknown task with - changes nothing, bad input is refused');
+    setDayTask(TT, mon - 7, 'A 1h');
+    const TTs = sanitizeLog(JSON.parse(JSON.stringify(TT)));
+    ok(TTs.days[numToKey(mon - 7)] && TTs.days[numToKey(mon - 7)].mt['0'] === HR && dayStats(TTs, mon - 7).tasks[0][0] === 'A',
+      'worklog T: a day with only hand-set tasks is kept and survives a round trip');
+    const badMt = sanitizeLog({ v: 1, tasks: ['A'], days: { '2026-12-21': { segs: [], mt: { '0': 60000, '5': 1, '01': 2, 'x': 3, '-1': -4, '-2': 5 } } } });
+    ok(JSON.stringify(badMt.days['2026-12-21'].mt) === '{"0":60000}', 'worklog T: garbled hand-set entries are dropped');
 
     // tracker, fed by fake system and page events
     let TL = emptyLog(), writes = 0;
